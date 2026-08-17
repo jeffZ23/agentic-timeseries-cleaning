@@ -1,0 +1,19 @@
+# Generated benchmark artifacts — regenerate with `python src/generate.py`
+# (seeded and deterministic, so committing ~91MB of CSV is unnecessary)
+data/
+figures/
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+venv/
+
+# Secrets — never commit credentials
+.env
+*.key
+secrets.*
+
+# macOS
+.DS_Store

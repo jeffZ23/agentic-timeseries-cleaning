@@ -1,0 +1,12 @@
+# Core (required)
+numpy>=2.0
+pandas>=2.2
+matplotlib>=3.9
+
+# Agent providers — install whichever you use.
+# anthropic: for --provider anthropic (Claude)
+anthropic>=0.40
+# openai: for --provider openai, including local OpenAI-compatible
+# endpoints (Ollama, vLLM, LM Studio) via --base-url. Imported lazily,
+# so it is only needed if you actually use that provider.
+# openai>=1.50
