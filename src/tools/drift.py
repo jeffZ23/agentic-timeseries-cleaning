@@ -107,9 +107,30 @@ def correct_drift(
                 and abs(step_offset) >= min_offset
                 and abs(step_offset) >= step_snr * noise
             ):
-                correction[cp:] += step_offset
+                # A change point says *where* the level shifts, not which side is
+                # wrong. Correcting the later segment unconditionally is a real
+                # error: when a fault is a bounded window -- a unit switch that
+                # runs for a month and then stops -- the change point lands where
+                # the sensor RETURNS to normal, and correcting "after" adjusts the
+                # healthy data while leaving the corrupted window untouched.
+                #
+                # A healthy sensor sits at residual ~0 against its peers, so the
+                # displaced side is the faulty one. Correct whichever segment is
+                # further from zero, and bring it back to zero rather than merely
+                # equalising the two.
+                before = float(np.nanmean(resid[:cp]))
+                after = float(np.nanmean(resid[cp:]))
+
+                if abs(before) > abs(after):
+                    correction[:cp] += before
+                    segment, offset_applied = "before", before
+                else:
+                    correction[cp:] += after
+                    segment, offset_applied = "after", after
+
                 applied["step"] = {
-                    "offset": round(float(step_offset), 3),
+                    "offset": round(offset_applied, 3),
+                    "segment_corrected": segment,
                     "change_point": str(wide.index[cp]),
                 }
 
