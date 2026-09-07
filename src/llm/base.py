@@ -61,3 +61,12 @@ class LLMProvider:
         max_turns: int = 40,
     ) -> RunResult:
         raise NotImplementedError
+
+    def complete(self, *, system: str, user_message: str) -> str:
+        """One-shot text completion, no tools.
+
+        Used by triage and distillation, which are structured generation tasks
+        rather than agentic loops: the model is asked to explain evidence it has
+        been handed, not to go gather more.
+        """
+        raise NotImplementedError

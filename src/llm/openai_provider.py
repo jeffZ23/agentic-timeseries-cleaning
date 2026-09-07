@@ -113,3 +113,14 @@ class OpenAICompatibleProvider(LLMProvider):
                 )
 
         return RunResult(final_text=final_text, usage=usage)
+
+    def complete(self, *, system: str, user_message: str) -> str:
+        resp = self.client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_message},
+            ],
+            max_tokens=self.max_tokens,
+        )
+        return resp.choices[0].message.content or ""

@@ -163,6 +163,64 @@ python src/agent.py --provider openai --model llama-3.3-70b \
 Outputs are tagged by provider and model, so `evaluate.py` picks up each run as
 its own row — a model ablation requires no extra plumbing.
 
+## Human-in-the-loop review
+
+`src/hitl.py` runs the loop that makes the agent irreplaceable: it reviews its
+own findings with a domain expert and keeps what it learns.
+
+```
+scan → group → recall → triage → review → apply → distill
+```
+
+1. **scan** — the deterministic detectors flag suspect cells
+2. **group** — contiguous flags become `AnomalyEvent`s (18,380 flagged points
+   collapse to ~131 reviewable events)
+3. **recall** — established knowledge auto-resolves questions already settled
+4. **triage** — the model explains each event from its evidence and rates its own
+   certainty as `definite` or `dubious`
+5. **review** — an expert adjudicates the ambiguous ones, giving a reason
+6. **apply** — rejected findings are restored to their original values;
+   confirmed ones are repaired and imputed
+7. **distill** — the expert's reasoning becomes durable knowledge in `knowledge/`
+
+```bash
+# automated, for experiments — no human, no API cost
+python src/hitl.py --reviewer oracle --no-triage
+
+# full loop with a real expert at the terminal
+python src/hitl.py --reviewer cli --provider anthropic
+```
+
+### Why events, not cells
+
+The cleaning tools flag individual cells, which is right for repair and useless
+for review — nobody adjudicates 900 separate spike cells. Events group contiguous
+flags, and recurring findings in one series collapse further: a sensor emitting
+1,893 negative readings across a year is *one* question ("is this sensor's zero
+calibration broken?"), not 1,893. A review budget then selects the most
+informative events, balanced across detectors, so expert time goes to genuine
+ambiguity.
+
+### The oracle
+
+`OracleReviewer` answers from the ground-truth defect log behind the same
+interface as the human. Without it no experiment is repeatable — thousands of
+adjudications across dozens of datasets cannot come from a person. Its `accuracy`
+parameter degrades it deliberately, because a system that only works with a
+flawless expert is not a deployable result.
+
+### Auditability
+
+Every changed value traces to an event; every event carries the evidence that
+produced it, the model's explanation, and the named expert who ruled on it. Only
+`high`-confidence knowledge may auto-resolve anything, and each auto-resolution
+records which rule fired. This is what makes the pipeline defensible when the
+output is a public air-quality record.
+
+See [`docs/experiments/knowledge-transfer.md`](docs/experiments/knowledge-transfer.md)
+for the experiment measuring whether accumulated knowledge transfers to unseen
+data — including the false-suppression safety metric.
+
 ## Evaluation
 
 `src/evaluate.py` scores every method against the clean signal:

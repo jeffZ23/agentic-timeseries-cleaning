@@ -1,0 +1,267 @@
+"""Human-in-the-loop cleaning: scan, triage, review, distill, apply.
+
+Runs the full loop on a panel:
+
+  1. scan     deterministic detectors flag suspect cells
+  2. group    contiguous flags become reviewable anomaly events
+  3. recall   established knowledge auto-resolves settled questions
+  4. triage   the model explains each event and rates its own certainty
+  5. review   an expert (or oracle) adjudicates the ambiguous ones
+  6. apply    rejected findings are restored; confirmed ones are repaired
+  7. distill  the expert's reasoning becomes durable knowledge for next time
+
+Usage:
+    # automated, for experiments -- no human, no API cost
+    python src/hitl.py --reviewer oracle --no-triage
+
+    # full loop with a real expert at the terminal
+    python src/hitl.py --reviewer cli --provider anthropic
+
+    # measure knowledge transfer: run once to learn, again to benefit
+    python src/hitl.py --reviewer oracle --knowledge knowledge/
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+import tools as T
+from llm import make_provider
+from review.candidates import (
+    REVIEWABLE_FLAGS,
+    AnomalyEvent,
+    extract_events,
+    select_review_queue,
+    summarize_events,
+)
+from review.distill import distill_session
+from review.interface import (
+    CLIReviewer,
+    FileReviewer,
+    OracleReviewer,
+    run_review_session,
+)
+from review.knowledge import KnowledgeBase
+from review.webreview import build_review_page, load_decisions
+from review.triage import triage_events
+from tools.session import ORIGINAL_VALUE, CleaningSession
+
+DETECTOR_TO_FLAG = {v: k for k, v in REVIEWABLE_FLAGS.items()}
+
+
+def scan(session: CleaningSession) -> list[dict]:
+    """Run the detectors, but not imputation.
+
+    Gap filling is deliberately deferred until after review: imputing before the
+    expert rules would fabricate values over cells they may well restore.
+    """
+    return [
+        T.profile_data(session),
+        T.standardize_timeline(session, freq="h"),
+        T.validate_ranges(session, drop_to_nan=True),
+        T.detect_flatlines(session, min_run=6),
+        T.detect_outliers(session, window=25, n_sigma=5.0),
+        T.correct_drift(session, min_offset=2.0),
+    ]
+
+
+def apply_decisions(session: CleaningSession, events: list[AnomalyEvent]) -> dict:
+    """Make the expert's verdicts change the data.
+
+    A rejected finding means the detector was wrong and the reading was real, so
+    the original value is put back and the flag cleared. Without this step the
+    review is theatre -- the expert's knowledge has to reach the output, not just
+    the log.
+
+    Confirmed findings need no action: the detectors already removed or corrected
+    them, and imputation will fill what they emptied.
+    """
+    df = session.frame
+    if ORIGINAL_VALUE not in df.columns:
+        return {"n_restored_points": 0, "n_events_restored": 0}
+
+    values = df["value"].to_numpy(dtype=float)
+    originals = df[ORIGINAL_VALUE].to_numpy(dtype=float)
+    timestamps = df["timestamp"].to_numpy()
+
+    restored_points = 0
+    restored_events = 0
+    blocked_points = 0
+
+    for event in events:
+        if event.human_verdict != "rejected":
+            continue
+        flag_col = DETECTOR_TO_FLAG.get(event.detector)
+        if flag_col is None or flag_col not in df.columns:
+            continue
+
+        mask = (
+            (df["sensor_id"].to_numpy() == event.sensor_id)
+            & (df["variable"].to_numpy() == event.variable)
+            & df[flag_col].to_numpy(dtype=bool)
+            & (timestamps >= np.datetime64(pd.Timestamp(event.start)))
+            & (timestamps <= np.datetime64(pd.Timestamp(event.end)))
+        )
+        if not mask.any():
+            continue
+
+        # Rejecting one finding does not overturn the others. A wide drift span
+        # overlaps cells that separate detectors condemned as sentinel codes or
+        # impossible values, and those judgements still stand -- restoring them
+        # wholesale would put -9999 back into the record, where it is no longer
+        # NaN and so escapes imputation entirely.
+        still_condemned = np.zeros(len(df), dtype=bool)
+        for other_detector, other_flag in DETECTOR_TO_FLAG.items():
+            if other_detector == event.detector or other_flag not in df.columns:
+                continue
+            still_condemned |= df[other_flag].to_numpy(dtype=bool)
+
+        restorable = mask & ~still_condemned
+        blocked_points += int((mask & still_condemned).sum())
+
+        n = int(restorable.sum())
+        # Clear the flag across the whole event -- the expert overruled this
+        # detector -- but only put values back where nothing else objects.
+        df.loc[df.index[mask], flag_col] = False
+        if n == 0:
+            continue
+
+        values[restorable] = originals[restorable]
+        restored_points += n
+        restored_events += 1
+
+    df["value"] = values
+    return {
+        "n_restored_points": restored_points,
+        "n_events_restored": restored_events,
+        "n_blocked_by_other_detectors": blocked_points,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", default="data")
+    parser.add_argument("--knowledge", default="knowledge")
+    parser.add_argument(
+        "--reviewer", default="oracle", choices=["oracle", "cli", "web"]
+    )
+    parser.add_argument(
+        "--decisions",
+        default=None,
+        help="apply decisions.json exported from the web review page",
+    )
+    parser.add_argument("--review-out", default="review.html")
+    parser.add_argument("--expert-name", default="expert")
+    parser.add_argument("--oracle-accuracy", type=float, default=1.0)
+    parser.add_argument("--oracle-seed", type=int, default=0)
+    parser.add_argument("--budget", type=int, default=25, help="events shown to the expert")
+    parser.add_argument("--provider", default="anthropic")
+    parser.add_argument("--model", default=None)
+    parser.add_argument("--base-url", default=None)
+    parser.add_argument(
+        "--no-triage",
+        action="store_true",
+        help="skip LLM triage and distillation (deterministic only, no API cost)",
+    )
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args()
+
+    data = Path(args.data)
+    session_id = _dt.datetime.now().strftime("%Y%m%dT%H%M%S")
+    provider = None
+    if not args.no_triage:
+        provider = make_provider(args.provider, args.model, base_url=args.base_url)
+
+    report: dict = {"session_id": session_id, "reviewer": args.reviewer}
+
+    # -- 1-2. scan and group -------------------------------------------------
+    print("scanning panel ...")
+    session = CleaningSession.from_csv(str(data / "dirty.csv"))
+    scan(session)
+    events = extract_events(session)
+    report["events"] = summarize_events(events)
+    print(f"  {report['events']['n_events']} anomaly events "
+          f"from {report['events']['n_flagged_points']:,} flagged points")
+
+    # -- 3. recall prior knowledge ------------------------------------------
+    kb = KnowledgeBase(args.knowledge).load()
+    recall = kb.apply(events)
+    report["knowledge_before"] = kb.summary()
+    report["auto_resolved"] = recall["n_auto_resolved"]
+    if kb.items:
+        print(f"  knowledge base: {len(kb.items)} items, "
+              f"auto-resolved {recall['n_auto_resolved']} events")
+
+    # -- 4. triage -----------------------------------------------------------
+    open_events = [e for e in events if not e.is_settled]
+    if provider is not None and open_events:
+        print(f"triaging {len(open_events)} open events ...")
+        report["triage"] = triage_events(
+            open_events, provider, knowledge_context=kb.advisory_context()
+        )
+        print(f"  {report['triage']['n_definite']} definite, "
+              f"{report['triage']['n_dubious']} dubious")
+
+    # -- 5. review -----------------------------------------------------------
+    queue = select_review_queue(events, budget=args.budget)
+    print(f"presenting {len(queue)} events for review ...")
+
+    if args.reviewer == "web" and not args.decisions:
+        # Generate the page and stop. The expert reviews at their own pace and
+        # exports decisions.json; rerunning with --decisions resumes the loop.
+        path = build_review_page(session, queue, args.review_out, session_id)
+        print(f"\n  wrote review page to {path}")
+        print("  open it in a browser, review, then click 'Export decisions'.")
+        print(f"  resume with:  python src/hitl.py --reviewer web --decisions decisions.json")
+        return
+
+    if args.decisions:
+        reviewer = FileReviewer(load_decisions(args.decisions))
+    elif args.reviewer == "cli":
+        reviewer = CLIReviewer(args.expert_name)
+    else:
+        reviewer = OracleReviewer(
+            str(data / "defect_log.csv"),
+            accuracy=args.oracle_accuracy,
+            seed=args.oracle_seed,
+        )
+    report["review"] = run_review_session(queue, reviewer, session_id)
+    print(f"  confirmed {report['review']['n_confirmed']}, "
+          f"rejected {report['review']['n_rejected']}")
+
+    # -- 6. apply decisions, then fill remaining gaps ------------------------
+    report["applied"] = apply_decisions(session, events)
+    print(f"  restored {report['applied']['n_restored_points']:,} points "
+          f"from {report['applied']['n_events_restored']} rejected findings")
+    T.impute_gaps(session, short_gap_max=6, long_gap_max=24 * 7)
+
+    tag = f"hitl_{args.reviewer}"
+    out_csv = args.out or str(data / f"cleaned_{tag}.csv")
+    session.clean_frame().to_csv(out_csv, index=False)
+
+    # -- 7. distill ----------------------------------------------------------
+    if provider is not None:
+        print("distilling expert reasoning into knowledge ...")
+        report["distilled"] = distill_session(events, provider, kb, session_id)
+        print(f"  learned {report['distilled']['n_items']} items "
+              f"({len(report['distilled']['rejected'])} rejected as unsafe)")
+        for item in report["distilled"]["items"]:
+            print(f"    [{item['action']}] {item['statement']}")
+
+    report["provenance"] = session.history()
+    report["events_detail"] = [e.to_dict() for e in events]
+    run_log = data / f"hitl_run_{session_id}.json"
+    run_log.write_text(json.dumps(report, indent=2, default=str))
+
+    print(f"\nwrote cleaned panel to {out_csv}")
+    print(f"wrote run log to {run_log}")
+
+
+if __name__ == "__main__":
+    main()

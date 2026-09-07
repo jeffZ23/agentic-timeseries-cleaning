@@ -96,3 +96,12 @@ class AnthropicProvider(LLMProvider):
             messages.append({"role": "user", "content": results})
 
         return RunResult(final_text=final_text, usage=usage)
+
+    def complete(self, *, system: str, user_message: str) -> str:
+        resp = self.client.messages.create(
+            model=self.model,
+            max_tokens=self.max_tokens,
+            system=system,
+            messages=[{"role": "user", "content": user_message}],
+        )
+        return "".join(b.text for b in resp.content if b.type == "text")

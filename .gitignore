@@ -17,3 +17,7 @@ secrets.*
 
 # macOS
 .DS_Store
+
+# Review artifacts (regenerate with hitl.py --reviewer web)
+review.html
+decisions.json

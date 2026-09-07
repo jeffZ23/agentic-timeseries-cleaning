@@ -1,0 +1,190 @@
+"""Distillation: turn what the expert said into knowledge the system keeps.
+
+This is the step that makes the loop compound. Without it every review session
+starts from zero and the expert answers the same question forever; with it, a
+correction given once becomes a rule that resolves the same situation
+automatically on every future dataset.
+
+The hard part is not generating rules -- it is generating *safe* ones. A rule
+that is too broad silently suppresses real faults across the whole archive,
+which is a far worse failure than asking a redundant question. Three guards:
+
+  scope must be explicit     every rule names the sensors, variables, detectors
+                             or months it applies to; nothing is global
+  evidence must repeat       a pattern seen once is recorded as advisory, not
+                             as something that auto-resolves anything
+  provenance is mandatory    each rule cites the expert and session that
+                             justified it, so an auditor can trace any
+                             suppressed anomaly back to a human decision
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+from llm.base import LLMProvider
+from review.candidates import AnomalyEvent
+from review.knowledge import KnowledgeBase, make_item
+
+DISTILL_SYSTEM = """\
+You maintain the institutional knowledge base of a government air-quality \
+monitoring agency. A domain expert has just reviewed automated anomaly flags and \
+explained their decisions. Convert those explanations into reusable knowledge so \
+the system does not ask the same question again.
+
+Produce two kinds of item:
+- "rule": a general pattern that will recur, e.g. network-wide elevation during \
+a known seasonal event is a real episode rather than a fault.
+- "sensor_note": a fact about one specific instrument, e.g. a particular sensor \
+reads low after a recalibration.
+
+Safety requirements, which matter more than coverage:
+1. NEVER write a rule broader than the evidence supports. Every rule must be \
+scoped by some combination of sensor_id, variable, detector, months, \
+min_points, or network_elevated_min. A rule with an empty scope is forbidden.
+2. Only propose action "suppress" (auto-dismiss future matches) or "confirm" \
+(auto-accept) when the expert's reasoning was unambiguous AND the pattern \
+appeared more than once. Otherwise use "advisory", which informs future \
+reasoning without acting on its own.
+3. Do not restate a single incident as a general law. If one spike on one day \
+was judged real, that is a sensor_note, not a rule about all spikes.
+4. Prefer few, well-supported items over many speculative ones. Returning an \
+empty array is a valid and often correct answer.
+
+Return ONLY a JSON array. Each object must have: "kind" ("rule"|"sensor_note"), \
+"statement" (one sentence, the claim itself), "scope" (object; may include \
+sensor_id, variable, detector, months as a list of integers, min_points, \
+network_elevated_min), "action" ("suppress"|"confirm"|"advisory"), \
+"confidence" ("high"|"medium"|"low"), "rationale" (why this is justified, \
+citing what the expert said).\
+"""
+
+
+def _extract_json(text: str) -> list[dict]:
+    text = text.strip()
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    if fenced:
+        text = fenced.group(1).strip()
+    start, end = text.find("["), text.rfind("]")
+    if start == -1 or end == -1:
+        return []
+    try:
+        parsed = json.loads(text[start : end + 1])
+        return parsed if isinstance(parsed, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+ALLOWED_SCOPE_KEYS = {
+    "sensor_id",
+    "variable",
+    "detector",
+    "months",
+    "min_points",
+    "network_elevated_min",
+}
+
+
+def _is_safe(item: dict) -> tuple[bool, str]:
+    """Reject knowledge that would be unsafe to apply automatically."""
+    scope = item.get("scope")
+    if not isinstance(scope, dict) or not scope:
+        return False, "empty scope (would apply to every event)"
+    unknown = set(scope) - ALLOWED_SCOPE_KEYS
+    if unknown:
+        return False, f"unknown scope keys: {sorted(unknown)}"
+    if item.get("action") not in {"suppress", "confirm", "advisory"}:
+        return False, "invalid action"
+    if not str(item.get("statement", "")).strip():
+        return False, "empty statement"
+    return True, ""
+
+
+def distill_session(
+    events: list[AnomalyEvent],
+    provider: LLMProvider,
+    knowledge: KnowledgeBase,
+    session_id: str,
+    dry_run: bool = False,
+) -> dict:
+    """Convert reviewed events into persisted knowledge items.
+
+    Only events a human actually ruled on are used; auto-resolved ones carry no
+    new information. Items failing the safety checks are recorded as rejected
+    rather than silently dropped, so the failure mode stays visible.
+    """
+    reviewed = [
+        e
+        for e in events
+        if e.is_settled
+        and e.human_reason
+        and not e.reviewed_by.startswith("knowledge:")
+    ]
+    if not reviewed:
+        return {"n_reviewed": 0, "n_items": 0, "items": [], "rejected": []}
+
+    payload = json.dumps(
+        [
+            {
+                "sensor": e.sensor_id,
+                "variable": e.variable,
+                "detector": e.detector,
+                "period": f"{e.start} -> {e.end}",
+                "n_points": e.n_points,
+                "evidence": e.evidence,
+                "agent_said": e.explanation,
+                "expert_verdict": e.human_verdict,
+                "expert_reason": e.human_reason,
+            }
+            for e in reviewed
+        ],
+        indent=1,
+    )
+
+    text = provider.complete(
+        system=DISTILL_SYSTEM,
+        user_message=(
+            f"An expert reviewed {len(reviewed)} anomalies in this session. "
+            f"Extract durable knowledge:\n\n{payload}"
+        ),
+    )
+
+    author = next((e.reviewed_by for e in reviewed if e.reviewed_by), "expert")
+    kept: list[dict] = []
+    rejected: list[dict] = []
+
+    for raw in _extract_json(text):
+        ok, why = _is_safe(raw)
+        if not ok:
+            rejected.append({"statement": raw.get("statement", "?"), "reason": why})
+            continue
+        item = make_item(
+            kind=raw.get("kind", "rule"),
+            statement=str(raw["statement"]).strip(),
+            scope=raw["scope"],
+            action=raw["action"],
+            rationale=str(raw.get("rationale", "")).strip(),
+            author=author,
+            session_id=session_id,
+            confidence=raw.get("confidence", "medium"),
+        )
+        if not dry_run:
+            knowledge.add(item)
+        kept.append(
+            {
+                "id": item.id,
+                "kind": item.kind,
+                "statement": item.statement,
+                "action": item.action,
+                "confidence": item.confidence,
+                "scope": item.scope,
+            }
+        )
+
+    return {
+        "n_reviewed": len(reviewed),
+        "n_items": len(kept),
+        "items": kept,
+        "rejected": rejected,
+    }
