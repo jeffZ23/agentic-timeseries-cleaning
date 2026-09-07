@@ -294,6 +294,32 @@ Unit tests on small fixtures with known answers (one injected spike plus one rea
 episode → assert the spike is flagged and the episode spared) are the highest-
 value next step.
 
+## Corruption profiles
+
+Two named profiles, both containing all 14 defect families -- they differ in
+*rate*, not taxonomy, so results stay comparable.
+
+| Profile | Anomalous cells | Purpose |
+|---|---|---|
+| `default` | ~15.8% | stress test: heavy damage, exercises every detector hard |
+| `golden` | **~5.1%** | realistic evaluation set, in the range reported for operational low-cost networks |
+
+```bash
+python src/generate.py --out data_golden --profile golden --wide
+python src/verify.py --data data_golden --figures figures_golden
+```
+
+The rate is measured as *value-level* anomalous cells (spikes, drift, sentinels,
+flatlines, outages, ...) over all cells; row-level defects such as timestamp
+jitter are counted separately since they corrupt a row's position rather than
+its value.
+
+An unrealistically dirty panel flatters the cleaning step -- when a sixth of the
+data is visibly broken, almost any method posts a large improvement -- so the
+golden set is the fairer basis for reported results. Drift extents are reduced
+rather than drift removed: it is the widest family, and at default span two
+drifting sensors alone would exceed the whole 5% budget.
+
 ## The dataset
 
 Six sensors across three site types (urban / suburban / background), six

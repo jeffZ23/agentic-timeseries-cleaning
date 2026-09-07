@@ -150,6 +150,13 @@ def main() -> None:
         label = f"LLM agent ({tag})" if tag else "LLM agent"
         methods[label] = pd.read_csv(path, parse_dates=["timestamp"])
 
+    # Human-in-the-loop runs, one row per reviewer type.
+    for path in sorted(data.glob("cleaned_hitl*.csv")):
+        tag = path.stem.replace("cleaned_hitl", "").lstrip("_")
+        methods[f"HITL ({tag})" if tag else "HITL"] = pd.read_csv(
+            path, parse_dates=["timestamp"]
+        )
+
     rows = []
     for label, cleaned in methods.items():
         s = score(cleaned, truth)

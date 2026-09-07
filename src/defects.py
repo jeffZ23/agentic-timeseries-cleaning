@@ -58,7 +58,16 @@ class DefectConfig:
     impossible_rate: float = 0.0015
     sentinel_rate: float = 0.002
     n_drift_linear: int = 5          # (sensor, variable) pairs that drift
+    # Fraction of a series a linear drift covers. Drift is the widest defect
+    # family by far, so its extent -- not just how many series drift -- governs
+    # the overall corruption rate.
+    drift_linear_span: tuple = (0.25, 0.60)
     n_drift_step: int = 4
+    # Where a recalibration step falls. A step corrupts everything after it, so
+    # a late change point yields a smaller affected span.
+    drift_step_position: tuple = (0.20, 0.80)
+    # Cap on how much of a series a step may corrupt; None means to the end.
+    drift_step_max_span: float | None = None
     n_flatlines: int = 8
     flatline_min_hours: int = 4
     flatline_max_hours: int = 48
@@ -70,6 +79,74 @@ class DefectConfig:
     jitter_rate: float = 0.06
     out_of_order_rate: float = 0.01
     inject_dst_artifacts: bool = True
+
+
+def golden_config(seed: int = 421) -> DefectConfig:
+    """A curated evaluation set: ~5% of cells carry a value-level anomaly.
+
+    The default profile corrupts ~16% of cells, which is deliberately punishing
+    and useful for stress-testing detectors. It is not, however, what a real
+    monitoring archive looks like, and an unrealistically dirty panel flatters
+    the cleaning step: when a sixth of the data is visibly broken, almost any
+    method posts a large improvement.
+
+    This profile targets ~5%, in the range reported for operational low-cost
+    networks. Every one of the fourteen defect families is still present -- the
+    point is a realistic *rate*, not a narrower taxonomy -- so the same
+    detection and repair metrics apply and results remain comparable.
+
+    Drift extents are reduced rather than drift being removed: drift is the
+    widest family, and left at its default span two drifting sensors alone would
+    exceed the whole anomaly budget.
+    """
+    return DefectConfig(
+        seed=seed,
+        missing_random_rate=0.0135,
+        n_outages=8,
+        outage_min_hours=6,
+        outage_max_hours=48,
+        spike_rate=0.0028,
+        impossible_rate=0.0011,
+        sentinel_rate=0.0015,
+        n_drift_linear=3,
+        drift_linear_span=(0.08, 0.18),
+        n_drift_step=3,
+        drift_step_position=(0.30, 0.70),
+        drift_step_max_span=0.16,
+        n_flatlines=7,
+        flatline_min_hours=4,
+        flatline_max_hours=24,
+        n_noise_bursts=4,
+        n_unit_switches=2,
+        duplicate_rate=0.002,
+        jitter_rate=0.02,
+        out_of_order_rate=0.004,
+    )
+
+
+# Named corruption profiles. `default` is the heavy stress-test panel; `golden`
+# is the realistic ~5% evaluation set.
+PROFILES = {
+    "default": DefectConfig,
+    "golden": golden_config,
+}
+
+# Families that corrupt a *value* (as opposed to a row's timestamp or
+# multiplicity). These are what the anomaly rate is measured against.
+VALUE_LEVEL_TYPES = frozenset(
+    {
+        "missing_random",
+        "missing_outage",
+        "spike",
+        "impossible_value",
+        "sentinel_code",
+        "drift_linear",
+        "drift_step",
+        "flatline",
+        "noise_burst",
+        "unit_switch",
+    }
+)
 
 
 class DefectLogger:
@@ -292,7 +369,8 @@ def inject_drift_linear(df, groups, cfg, rng, logger) -> None:
         key = keys[ki]
         positions = groups[key]
         length = len(positions)
-        span = int(rng.integers(int(length * 0.25), int(length * 0.6)))
+        lo_f, hi_f = cfg.drift_linear_span
+        span = int(rng.integers(max(2, int(length * lo_f)), max(3, int(length * hi_f))))
         start = int(rng.integers(0, max(1, length - span)))
         window = positions[start : start + span]
         current = df.iloc[window]["value"].to_numpy()
@@ -316,8 +394,12 @@ def inject_drift_step(df, groups, cfg, rng, logger) -> None:
         key = keys[ki]
         positions = groups[key]
         length = len(positions)
-        change_point = int(rng.integers(int(length * 0.2), int(length * 0.8)))
-        window = positions[change_point:]
+        lo_f, hi_f = cfg.drift_step_position
+        change_point = int(rng.integers(int(length * lo_f), int(length * hi_f)))
+        end = length
+        if cfg.drift_step_max_span is not None:
+            end = min(length, change_point + int(length * cfg.drift_step_max_span))
+        window = positions[change_point:end]
         current = df.iloc[window]["value"].to_numpy()
         offset = rng.uniform(0.2, 0.6) * np.nanmean(np.abs(current)) * rng.choice([1.0, -1.0])
         _apply(

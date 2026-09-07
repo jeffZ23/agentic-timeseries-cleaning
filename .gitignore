@@ -1,7 +1,10 @@
 # Generated benchmark artifacts — regenerate with `python src/generate.py`
 # (seeded and deterministic, so committing ~91MB of CSV is unnecessary)
 data/
+data_golden/
 figures/
+figures_golden/
+knowledge_golden/
 
 # Python
 __pycache__/

@@ -20,6 +20,12 @@ DATA = Path("data")
 FIGURES = Path("figures")
 
 
+def _set_paths(data_dir: str, fig_dir: str) -> None:
+    """Point the checks at a different dataset (e.g. the golden set)."""
+    global DATA, FIGURES
+    DATA, FIGURES = Path(data_dir), Path(fig_dir)
+
+
 def load() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     clean = pd.read_csv(DATA / "clean.csv", parse_dates=["timestamp"])
     dirty = pd.read_csv(DATA / "dirty.csv", parse_dates=["timestamp"])
@@ -182,6 +188,14 @@ def figures(clean: pd.DataFrame, dirty: pd.DataFrame, log: pd.DataFrame) -> None
 
 
 def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", default="data")
+    parser.add_argument("--figures", default="figures")
+    args = parser.parse_args()
+    _set_paths(args.data, args.figures)
+
     clean, dirty, log = load()
     physical_checks(clean)
     defect_checks(dirty, log)

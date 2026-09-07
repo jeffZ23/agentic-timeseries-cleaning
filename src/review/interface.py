@@ -24,11 +24,30 @@ from review.candidates import AnomalyEvent
 
 # Which injected defect families each detector is trying to catch. Used only by
 # the oracle, which is allowed to see ground truth; nothing else may import this.
+# A detector is defined by what it *observes*, not by which injector produced
+# the corruption, so the mapping is deliberately many-to-many. Assuming a 1:1
+# correspondence makes the oracle reject correct detections: `impossible_value`
+# is only injected on pollutants, yet the range validator legitimately catches
+# out-of-range temperature produced by a unit switch. The oracle would find no
+# overlap, call the detection wrong, and distillation would then learn a rule
+# suppressing a detector that was doing its job.
 DETECTOR_TO_DEFECTS = {
+    # A sentinel is a specific reserved value, so this one really is exact.
     "sentinel": {"sentinel_code"},
-    "impossible": {"impossible_value"},
-    "spike": {"spike"},
+    # Range validation catches anything that pushes a reading outside physical
+    # bounds, whatever produced it.
+    "impossible": {
+        "impossible_value",
+        "unit_switch",
+        "spike",
+        "noise_burst",
+        "drift_linear",
+        "drift_step",
+    },
+    # A degraded-precision burst presents as a cluster of spike-like excursions.
+    "spike": {"spike", "noise_burst"},
     "flatline": {"flatline"},
+    # A unit switch reads as a large sustained offset against peers.
     "drift": {"drift_linear", "drift_step", "unit_switch"},
 }
 

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from defects import DefectConfig, inject_all
+from defects import PROFILES, VALUE_LEVEL_TYPES, inject_all
 from domain import UNITS, VALID_RANGES, VARIABLES
 from signals import SignalConfig, generate_clean
 
@@ -41,6 +41,15 @@ def summarize(clean: pd.DataFrame, dirty: pd.DataFrame, log: pd.DataFrame) -> di
         "n_defects_logged": int(len(log)),
         "defects_by_type": {k: int(v) for k, v in by_type.items()},
         "n_missing_cells_in_dirty": n_missing,
+        "anomaly_rate_pct": round(
+            100.0
+            * len(
+                log[log["defect_type"].isin(VALUE_LEVEL_TYPES)]
+                .drop_duplicates(subset=["timestamp", "sensor_id", "variable"])
+            )
+            / len(clean),
+            3,
+        ),
         "pct_missing": round(100.0 * n_missing / len(dirty), 3),
         "pct_rows_affected": round(100.0 * len(log) / len(dirty), 3),
     }
@@ -51,6 +60,12 @@ def main() -> None:
     parser.add_argument("--out", default="data", help="output directory")
     parser.add_argument("--seed", type=int, default=20240719, help="signal seed")
     parser.add_argument("--defect-seed", type=int, default=421, help="defect seed")
+    parser.add_argument(
+        "--profile",
+        default="default",
+        choices=sorted(PROFILES),
+        help="corruption profile: 'default' (~16%% of cells) or 'golden' (~5%%)",
+    )
     parser.add_argument("--start", default="2024-01-01 00:00")
     parser.add_argument("--end", default="2024-12-31 23:00")
     parser.add_argument(
@@ -64,7 +79,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     signal_cfg = SignalConfig(start=args.start, end=args.end, seed=args.seed)
-    defect_cfg = DefectConfig(seed=args.defect_seed)
+    defect_cfg = PROFILES[args.profile](seed=args.defect_seed)
 
     print("generating clean signal ...")
     clean = generate_clean(signal_cfg)
@@ -104,6 +119,7 @@ def main() -> None:
                 for s in signal_cfg.network
             ],
         },
+        "profile": args.profile,
         "defect_config": vars(defect_cfg),
         "variables": VARIABLES,
         "units": UNITS,
