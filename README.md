@@ -72,19 +72,31 @@ delete) is the headline example.
 
 ## Quickstart
 
+The whole workflow, one command:
+
 ```bash
 pip install -r requirements.txt
-python src/generate.py --out data --wide   # build the benchmark
-python src/verify.py                       # generator checks + figures
-python src/pipeline.py --data data         # expert pipeline over the tools
-python src/evaluate.py --data data         # results table (all methods)
+./run_demo.sh --no-llm      # deterministic path: no API key, no cost
+./run_demo.sh               # full demo including the LLM agent
+./run_demo.sh --web         # also builds the expert review page
 ```
 
-To run the agent, set credentials for whichever provider you use:
+Or run the stages individually:
+
+```bash
+python src/generate.py --out data_golden --profile golden --wide
+python src/verify.py --data data_golden --figures figures_golden
+python src/pipeline.py --data data_golden --out data_golden/cleaned_pipeline.csv
+python src/hitl.py --data data_golden --reviewer oracle --no-triage
+python src/evaluate.py --data data_golden
+```
+
+The LLM stages need credentials for whichever provider you use:
 
 ```bash
 export ANTHROPIC_API_KEY=...
-python src/agent.py --provider anthropic --model claude-opus-4-8
+python src/agent.py --data data_golden --provider anthropic --model claude-opus-4-8
+python src/hitl.py  --data data_golden --reviewer oracle --provider anthropic
 ```
 
 ## Tool layer
