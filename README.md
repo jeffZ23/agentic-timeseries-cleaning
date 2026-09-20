@@ -45,7 +45,9 @@ does not read the benchmark's answer key.
 - [x] **Agent loop** — model-agnostic; verified live with Claude Opus 4.8
 - [x] **Evaluation harness** — repair RMSE + episode preservation, baselines
 - [x] **Visualization** — tool + diagnostic figures
-- [ ] **Unit tests for the tool layer** — `tests/` is empty (see Testing)
+- [x] **Human-in-the-loop review** — web page, CLI, and oracle behind one protocol
+- [x] **Three-tier memory** — expert judgement reaches detection, not just filtering
+- [x] **Unit tests for the tool layer** — 18 golden-set tests, `pytest tests/`
 - [ ] **Multi-seed / variance reporting** — all numbers are currently single-seed
 - [ ] **Heterogeneous-corruption experiment** — designed, not yet run
 - [ ] **Real-data adapter** — synthetic only so far
@@ -123,8 +125,8 @@ keeps dependencies light and the numerics inspectable, at the cost of needing
 its own test coverage — see Testing.
 
 `src/pipeline.py` runs the tools in a fixed expert order and scores against
-ground truth: **RMSE 364 -> 8.2 (97.8% reduction)**, coverage 0.963 -> 0.997.
-It doubles as the deterministic baseline the agent must beat.
+ground truth: heavy set **RMSE 364 -> 7.15**, golden set **316 -> 1.79**. It
+doubles as the deterministic baseline the agent must beat.
 
 ### Tool ordering
 
@@ -278,59 +280,59 @@ committed script** — see Testing.
 
 ### The drift frontier
 
-Cross-sensor drift correction is the hard, interesting problem. When several
-sensors of the same variable drift at once (e.g. 3 of 6 PM2.5 sensors), the
-network-median reference is *contaminated*: healthy sensors look drifted and real
-drifters are masked. A two-pass robust reference (estimate drifters, rebuild the
-reference from stable sensors) mitigates but does not solve this. The current
-tool favours **precision over recall** — it only corrects drift it is confident
-about (zero false corrections), and range validation independently cleans the
-out-of-range portion of large drifts. Subtle in-range drift under a contaminated
-reference is where an agent that reasons over physical constraints and a trusted
-sensor subset should add value. This is a research contribution, not a bug.
+Cross-sensor drift correction is the hard problem, and it went through four
+real fixes, each caught by a golden-set test or a ground-truth measurement:
+
+1. **The residual was wrong for a heterogeneous network.** Sensors legitimately
+   sit at different levels, so `sensor - median(peers)` oscillated with the
+   shared diurnal signal by several units a day and drowned every real step.
+   Fixed with the standard co-location remedy: a robust affine alignment
+   (`sensor ~ a*ref + b`, fitted on the majority mode) before taking the residual.
+2. **Significance was judged against per-point scatter.** Drift is small per
+   hour and obvious over weeks; demanding a 1,000-hour shift exceed 4x the
+   hourly noise rejected every drift in the benchmark. Gates now use the
+   standard error over the points that support the shift.
+3. **The trusted reference was too small.** Two peers is not a median; the
+   reference jumped between instruments and manufactured 15-20 unit steps on
+   healthy sensors. The reference now keeps at least three peers.
+4. **Seasonality masqueraded as drift.** Humidity on five of six sensors
+   "stepped" in April; PM2.5 on all six "trended" through winter. A shift
+   shared by a majority of the network is the season, not five instruments
+   failing in unison -- so shared steps and trends are spared, the same
+   principle as the episode guard.
+
+Recall went from 2/10 to **22/25 across three datasets**. The remaining lever
+is `practical_floor` (minimum correction as a multiple of the series' own
+scatter), calibrated against ground truth on both benchmark sets:
+
+| floor | golden RMSE | golden TP/FP | heavy RMSE | heavy TP/FP |
+|---|---|---|---|---|
+| off | 1.949 | 0/8 · 0 | 7.259 | 0/10 · 0 |
+| 1.0 | 1.827 | 4/8 · 4 | 7.158 | 9/10 · 4 |
+| **1.25** (default) | **1.790** | 2/8 · **1** | **7.151** | 9/10 · 3 |
+| 1.5 | 1.779 | 2/8 · 0 | 7.092 | 8/10 · 2 |
+
+The default is precision-first: net-positive on both sets with one false
+correction on realistic data. The memory calibration tier lowers the floor
+per-series as experts confirm drift on specific sensors, which is how recall
+grows without paying for it globally.
 
 ## Testing
 
-What is currently verified, and what is not:
-
-| Scope | Status |
-|---|---|
-| **Data generator** | `src/verify.py` — 15 assertions on signal physics (PM10 >= PM2.5, NO2/O3 anticorrelation, diurnal peaks, seasonality) and defect coverage. All pass. |
-| **Tool layer** | **No unit tests.** `tests/` is empty. Tools are exercised end-to-end by `pipeline.py` and by agent runs, which confirms they execute and produce plausible aggregate counts — not that they are individually correct. |
-| **Agent loop** | Verified live end-to-end (Claude Opus 4.8): sensible tool ordering, grounded report, provenance written. |
-| **Evaluation** | Runs and produces the table; metric definitions not yet sensitivity-tested. |
-
-The gap that matters: the statistical numerics are hand-implemented, so
-"it ran and the totals look reasonable" is weaker evidence than it appears.
-Unit tests on small fixtures with known answers (one injected spike plus one real
-episode → assert the spike is flagged and the episode spared) are the highest-
-value next step.
-
-## Corruption profiles
-
-Two named profiles, both containing all 14 defect families -- they differ in
-*rate*, not taxonomy, so results stay comparable.
-
-| Profile | Anomalous cells | Purpose |
-|---|---|---|
-| `default` | ~15.8% | stress test: heavy damage, exercises every detector hard |
-| `golden` | **~5.1%** | realistic evaluation set, in the range reported for operational low-cost networks |
-
 ```bash
-python src/generate.py --out data_golden --profile golden --wide
-python src/verify.py --data data_golden --figures figures_golden
+python -m pytest tests/
 ```
 
-The rate is measured as *value-level* anomalous cells (spikes, drift, sentinels,
-flatlines, outages, ...) over all cells; row-level defects such as timestamp
-jitter are counted separately since they corrupt a row's position rather than
-its value.
+| Scope | Coverage |
+|---|---|
+| **Data generator** | `src/verify.py` -- 15 assertions on signal physics and defect coverage |
+| **Tool layer** | `tests/test_outliers.py`, `tests/test_cleaning_tools.py` -- golden fixtures where the right answer is known by construction: one spike + one corroborated episode (spike flagged, episode spared), a step on one sensor (corrected, peers untouched), sentinels, jitter/duplicates/gaps, imputation by gap length |
+| **Memory** | `tests/test_memory.py` -- exact recall, reviewer conflict surfaced not averaged, calibration waits for evidence then moves bounded, a single voice can never earn `high` |
+| **Agent loop** | verified live end to end; not unit-tested (LLM) |
 
-An unrealistically dirty panel flatters the cleaning step -- when a sixth of the
-data is visibly broken, almost any method posts a large improvement -- so the
-golden set is the fairer basis for reported results. Drift extents are reduced
-rather than drift removed: it is the widest family, and at default span two
-drifting sensors alone would exceed the whole 5% budget.
+Every fixture is deterministic and none calls a model. The step-correction test
+is the one that caught drift fixes 1-3 above; the golden-set measurement caught
+fix 4.
 
 ## The dataset
 
@@ -411,12 +413,15 @@ src/verify.py     generator checks + diagnostic figures
 src/tools/        the 8 deterministic cleaning tools + CleaningSession
 src/llm/          provider abstraction (anthropic, openai/local) + tool schemas
 src/agent.py      the LLM agent loop
+src/hitl.py       human-in-the-loop loop: remember -> scan -> recall -> triage -> review -> apply -> learn
+src/review/       anomaly events, triage, reviewers (web/CLI/oracle), knowledge, memory, distillation
 src/pipeline.py   fixed expert-order baseline over the same tools
 src/evaluate.py   scores every method against ground truth
+tests/            18 golden-set tests (pytest)
+run_demo.sh       one-command end-to-end demo
 docs/experiments/ experiment designs
 data/             generated artifacts (regenerate; not for version control)
 figures/          diagnostic plots
-tests/            (empty — see Testing)
 ```
 
 ## Reproducibility

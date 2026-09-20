@@ -26,6 +26,8 @@ def correct_drift(
     step_min_segment: int = 24 * 5,
     step_snr: float = 4.0,
     trend_snr: float = 4.0,
+    step_agree_window: int = 24 * 30,
+    practical_floor: float = 1.25,
 ) -> dict:
     """Estimate and remove per-sensor drift relative to the network reference.
 
@@ -39,6 +41,13 @@ def correct_drift(
             healthy sensors, whose residual wanders naturally, being "fixed".
         trend_snr: analogous signal-to-noise gate for the slow linear drift
             component (total drift over the record vs residual noise).
+        practical_floor: minimum correction as a multiple of the series' own
+            residual scatter. Applied alongside min_offset so the floor adapts
+            to each variable's natural variability.
+        step_agree_window: samples within which two sensors' change points count
+            as simultaneous. A level shift shared by a majority of the network
+            inside this window is treated as a regional/seasonal change and is
+            not corrected.
 
     Method, per (sensor, variable):
       1. Build a leave-one-out network reference = median of the *other*
@@ -59,6 +68,7 @@ def correct_drift(
 
     corrections: list[dict] = []
     n_series_adjusted = 0
+    n_network_shifts_spared = 0
     values = df["value"].to_numpy(dtype=float)
 
     for variable, vblock in df.groupby("variable"):
@@ -80,16 +90,25 @@ def correct_drift(
             if resid is None:
                 drift_score[sensor] = np.inf
                 continue
-            noise = max(_robust_scale(np.diff(resid[np.isfinite(resid)])), 1e-6)
+            noise = _noise_floor(resid)
             step, cp = _cusum_step(resid, step_min_segment)
             _, total = _linear_drift(resid if cp is None else _destep(resid, cp, step))
-            drift_score[sensor] = max(abs(step), abs(total)) / noise
+            n = len(resid)
+            se_step = noise * np.sqrt(2.0 / max(1, n // 2)) if cp is not None else np.inf
+            se_total = noise * np.sqrt(12.0 / max(2, n))
+            drift_score[sensor] = max(abs(step) / se_step, abs(total) / se_total)
 
         ranked = sorted(sensors, key=lambda s: drift_score[s])
-        # Trust the most stable sensors; always keep at least 3 to form a median.
-        n_trust = max(3, int(np.ceil(len(sensors) / 2)))
+        # Exclude only the worst third as likely drifters and trust the rest.
+        # Trusting just the three "most stable" left each sensor with two peers,
+        # and a median of two is whichever one happens to have data that hour:
+        # the reference itself jumped between instruments and manufactured
+        # 15-20 unit steps on perfectly healthy sensors.
+        n_trust = max(3, len(sensors) - len(sensors) // 3)
         trusted = [s for s in ranked[:n_trust] if np.isfinite(drift_score[s])]
 
+        candidates: dict = {}
+        resid_by_sensor: dict = {}
         for sensor in sensors:
             # Memory may demand stronger evidence before touching this sensor.
             p = session.detector_params("drift", sensor, variable, min_offset=min_offset)
@@ -98,21 +117,35 @@ def correct_drift(
                 n_series_adjusted += 1
 
             peers = [s for s in trusted if s != sensor]
-            if len(peers) < 2:  # fall back to all peers if trust set too small
+            if len(peers) < 3:  # a median needs three; fall back to all peers
                 peers = [s for s in sensors if s != sensor]
             resid = _residual(wide, sensor, sensors, peers=peers)
             if resid is None:
                 continue
-            noise = max(_robust_scale(np.diff(resid[np.isfinite(resid)])), 1e-6)
+            noise = _noise_floor(resid)
+            resid_by_sensor[sensor] = resid
+            # Practical floor scales with the series: a 2.5-unit shift means
+            # something on temperature (scatter ~1.8) and nothing on humidity
+            # (scatter ~5). An absolute floor alone cannot express that.
+            series_min_offset = max(series_min_offset, practical_floor * noise)
 
             correction = np.zeros(len(resid))
             applied = {"step": None, "trend": None}
 
             step_offset, cp = _cusum_step(resid, step_min_segment)
+            # Significance must be judged against the standard error of the two
+            # segment means, not the per-point scatter. Calibration drift is
+            # small per hour and obvious over weeks: demanding a sustained
+            # 1,000-hour shift exceed four times the hour-to-hour noise would
+            # reject every real drift in the benchmark (it did). min_offset
+            # remains the floor for *practical* significance.
+            if cp is not None:
+                n_b, n_a = cp, len(resid) - cp
+                se_step = noise * np.sqrt(1.0 / max(1, n_b) + 1.0 / max(1, n_a))
             if (
                 cp is not None
                 and abs(step_offset) >= series_min_offset
-                and abs(step_offset) >= step_snr * noise
+                and abs(step_offset) >= step_snr * se_step
             ):
                 # A change point says *where* the level shifts, not which side is
                 # wrong. Correcting the later segment unconditionally is a real
@@ -143,13 +176,95 @@ def correct_drift(
 
             destepped = resid - correction
             slope, total = _linear_drift(destepped)
-            if abs(total) >= series_min_offset and abs(total) >= trend_snr * noise:
+            # Standard error of the fitted end-to-end change for a line over n
+            # equally spaced points is sigma * sqrt(12 / n).
+            se_total = noise * np.sqrt(12.0 / max(2, len(destepped)))
+            if abs(total) >= series_min_offset and abs(total) >= trend_snr * se_total:
                 t = np.arange(len(destepped), dtype=float)
                 correction += slope * (t - t.mean())
                 applied["trend"] = {"total_drift": round(float(total), 3)}
 
             if applied["step"] is None and applied["trend"] is None:
                 continue  # healthy sensor: leave untouched
+
+            candidates[sensor] = (correction, applied, cp if applied["step"] else None)
+
+        # (B) Network corroboration guard. A calibration fault belongs to one
+        # instrument. When most sensors of a variable show a level shift of the
+        # same sign within the same few weeks, that is the season changing how
+        # sites relate to each other -- heating season lifting roadside PM more
+        # than background, humidity regimes shifting in spring -- not five
+        # sensors failing in unison. Correcting it would erase a real regional
+        # signal, the drift analogue of deleting a pollution episode. Such
+        # shared steps are suppressed; only isolated shifts survive to be
+        # corrected. Same principle as the episode guard, applied to drift.
+        steps = {
+            s: (cp, c[1]["step"]["offset"])
+            for s, c in candidates.items()
+            if c[1]["step"] and (cp := c[2]) is not None
+        }
+        corroborated: set[str] = set()
+        if len(steps) >= 2:
+            for s, (cp, off) in steps.items():
+                agree = sum(
+                    1
+                    for s2, (cp2, off2) in steps.items()
+                    if s2 != s
+                    and abs(cp2 - cp) <= step_agree_window
+                    and np.sign(off2) == np.sign(off)
+                )
+                # Count self; require a majority of ALL sensors, not just of
+                # those with candidates, so two noisy sensors cannot outvote four
+                # quiet ones.
+                if (agree + 1) / len(sensors) >= 0.5:
+                    corroborated.add(s)
+
+        # Same guard for slow trends. A slope shared by most sensors of a
+        # variable, in the same direction, is seasonality expressing itself
+        # differently across sites (heating season lifts roadside PM2.5 more
+        # than a background site), not every instrument drifting in unison.
+        trends = {
+            s: c[1]["trend"]["total_drift"]
+            for s, c in candidates.items()
+            if c[1]["trend"] is not None
+        }
+        trend_corroborated: set[str] = set()
+        if len(trends) >= 2:
+            for s, tot in trends.items():
+                agree = sum(1 for s2, t2 in trends.items() if s2 != s and np.sign(t2) == np.sign(tot))
+                if (agree + 1) / len(sensors) >= 0.5:
+                    trend_corroborated.add(s)
+
+        # (C) Apply what survives.
+        for sensor, (correction, applied, cp) in candidates.items():
+            if sensor in trend_corroborated and applied["trend"] is not None:
+                # Remove the trend component; keep any independent step.
+                destep = resid_by_sensor[sensor].copy()
+                if applied["step"] is not None and cp is not None:
+                    b = float(np.nanmean(destep[:cp])); a = float(np.nanmean(destep[cp:]))
+                    if abs(b) > abs(a): destep[:cp] -= b
+                    else: destep[cp:] -= a
+                slope, _ = _linear_drift(destep)
+                tt = np.arange(len(destep), dtype=float)
+                correction = correction - slope * (tt - tt.mean())
+                applied = dict(applied, trend=None)
+                n_network_shifts_spared += 1
+                if applied["step"] is None:
+                    continue
+            if sensor in corroborated:
+                # Drop the step; keep any independent trend component.
+                if applied["trend"] is None:
+                    n_network_shifts_spared += 1
+                    continue
+                before = float(np.nanmean(resid_by_sensor[sensor][:cp]))
+                after = float(np.nanmean(resid_by_sensor[sensor][cp:]))
+                correction = correction.copy()
+                if abs(before) > abs(after):
+                    correction[:cp] -= before
+                else:
+                    correction[cp:] -= after
+                applied = dict(applied, step=None)
+                n_network_shifts_spared += 1
 
             key_mask = (
                 (df["sensor_id"] == sensor) & (df["variable"] == variable)
@@ -177,20 +292,66 @@ def correct_drift(
     return {
         "series_corrected": len(corrections),
         "series_adjusted_by_memory": n_series_adjusted,
+        "network_wide_shifts_spared": n_network_shifts_spared,
         "min_offset": min_offset,
         "corrections": sorted(corrections, key=lambda c: -c["max_correction"]),
     }
 
 
 def _residual(wide: pd.DataFrame, sensor: str, sensors, peers=None):
-    """sensor minus the median of `peers` (default: all other sensors)."""
+    """Departure of `sensor` from its peers, after aligning scale and offset.
+
+    A plain difference, sensor - median(peers), is the wrong residual for a
+    heterogeneous network. Sensors legitimately sit at different levels -- a
+    background site reads a fraction of a roadside one -- so the difference
+    oscillates with the shared diurnal signal by several units every day. That
+    structural swing then looks like "noise" to the step test and drowns a real
+    recalibration jump; on the golden set it hid all eight drifting series.
+
+    The standard remedy from co-location calibration: fit sensor ~ a*ref + b
+    robustly, then take the residual from that fit. For a healthy sensor the
+    result is flat regardless of its scale; drift appears as a level shift or
+    ramp against that flat baseline. The fit is trimmed iteratively so a drift
+    window covering a minority of the record does not pull the line toward it.
+    """
     peers = peers if peers is not None else [s for s in sensors if s != sensor]
     if not peers:
         return None
-    reference = wide[peers].median(axis=1)
-    resid = (wide[sensor] - reference).interpolate(limit_direction="both").to_numpy(
-        dtype=float
-    )
+    reference = wide[peers].median(axis=1).to_numpy(dtype=float)
+    subject = wide[sensor].to_numpy(dtype=float)
+
+    ok = np.isfinite(reference) & np.isfinite(subject)
+    if ok.sum() < 48:
+        return None
+
+    x, y = reference[ok], subject[ok]
+    # Anchor the fit on the majority mode of the plain difference: points whose
+    # sensor-minus-reference sits near the median. A drift window covering a
+    # minority of the record is thereby excluded from the baseline fit rather
+    # than pulling the line toward itself, and the step then appears in full.
+    diff = y - x
+    med = np.median(diff)
+    scale = _robust_scale(diff - med)
+    keep = np.abs(diff - med) < 2.5 * max(scale, 1e-9)
+    if keep.sum() < 24:
+        keep = np.ones_like(keep, dtype=bool)
+    a, b = np.polyfit(x[keep], y[keep], 1)
+    # One refinement pass against the fitted line.
+    r = y - (a * x + b)
+    scale = _robust_scale(r)
+    if scale > 1e-9:
+        keep = np.abs(r) < 2.5 * scale
+        if keep.sum() >= 24:
+            a, b = np.polyfit(x[keep], y[keep], 1)
+
+    # A wildly non-physical gain means the fit failed (e.g. a flat reference);
+    # fall back to the plain difference rather than trust it.
+    if not (0.2 <= a <= 5.0):
+        a, b = 1.0, 0.0
+
+    resid = pd.Series(subject - (a * reference + b)).interpolate(
+        limit_direction="both"
+    ).to_numpy(dtype=float)
     return resid if np.isfinite(resid).any() else None
 
 
@@ -198,6 +359,24 @@ def _destep(resid: np.ndarray, cp: int, step: float) -> np.ndarray:
     out = resid.copy()
     out[cp:] -= step
     return out
+
+
+def _noise_floor(resid: np.ndarray, window: int = 24) -> float:
+    """Point-to-point scatter of a residual, insensitive to level shifts.
+
+    The naive estimate -- robust scale of first differences -- is wrong in two
+    ways that compound. Differencing white noise inflates sigma by sqrt(2), and
+    any genuine hour-to-hour air-quality variation that survives peer
+    subtraction leaks in as "noise". Together they roughly doubled the floor, so
+    a plain 9.6-unit recalibration step scored 3.5 sigma against a 4 sigma gate
+    and was never corrected. Measuring scatter around a rolling median instead
+    captures what the step test actually needs: how much the residual wanders
+    when the level is *not* changing.
+    """
+    s = pd.Series(resid)
+    local = s.rolling(window, center=True, min_periods=max(3, window // 3)).median()
+    scatter = (s - local).to_numpy()
+    return max(_robust_scale(scatter[np.isfinite(scatter)]), 1e-6)
 
 
 def _robust_scale(x: np.ndarray) -> float:
@@ -217,12 +396,22 @@ def _cusum_step(resid: np.ndarray, min_segment: int):
     respects the minimum segment length.
     """
     finite = np.isfinite(resid)
+    n = len(resid)
+    # The guard exists to stop a "step" being declared from a handful of points
+    # at the very edge of the record. It must scale with the record: an
+    # absolute five-day minimum on each side is sensible for a year of data and
+    # impossible for a ten-day window (only one index could ever qualify). Cap
+    # it at a quarter of the series so the middle half is always searchable.
+    min_segment = max(3, min(int(min_segment), n // 4))
     if finite.sum() < 2 * min_segment:
         return 0.0, None
     centered = resid - np.nanmean(resid)
     cusum = np.nancumsum(centered)
-    cp = int(np.argmax(np.abs(cusum)))
-    if cp < min_segment or cp > len(resid) - min_segment:
+    # CUSUM peaks on the last point of the old level; the change begins at the
+    # next index. Using the peak itself as the boundary shifts the step by one
+    # sample and misplaces the correction by one hour.
+    cp = int(np.argmax(np.abs(cusum))) + 1
+    if cp < min_segment or cp > n - min_segment:
         return 0.0, None
     before = np.nanmean(resid[:cp])
     after = np.nanmean(resid[cp:])

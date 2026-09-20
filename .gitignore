@@ -28,3 +28,4 @@ data_golden2/
 knowledge_mem/
 knowledge_demo/
 *.sqlite
+knowledge_final/
