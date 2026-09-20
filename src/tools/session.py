@@ -45,6 +45,16 @@ class CleaningSession:
     frame: pd.DataFrame
     log: list[ActionRecord] = field(default_factory=list)
     _step: int = 0
+    # Optional per-series detector overrides derived from expert memory. Tools
+    # consult it if present; the agent never sees it. This is how prior human
+    # judgement changes what gets flagged, not just what gets filtered after.
+    policy: object | None = None
+
+    def detector_params(self, detector: str, sensor_id: str, variable: str, **defaults) -> dict:
+        """Effective parameters for one series, honouring any memory override."""
+        if self.policy is None:
+            return dict(defaults)
+        return self.policy.params(detector, sensor_id, variable, defaults)
 
     @classmethod
     def from_csv(cls, path: str) -> "CleaningSession":

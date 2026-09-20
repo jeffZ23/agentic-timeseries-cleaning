@@ -1,0 +1,301 @@
+"""Three-tier memory that feeds expert judgement back into detection.
+
+The knowledge base of distilled rules is one kind of memory, but on its own it
+only acts *after* detection, as a filter over what the detectors already
+flagged. Expert judgement should also change what gets flagged in the first
+place, and how it gets repaired. That needs two more tiers, both deterministic:
+
+  episodic     every decision a person made, verbatim, in an append-only
+               ledger. Exact recall: the same anomaly is never asked twice.
+               This is also the audit record -- who decided what, and when --
+               with no model in the path.
+
+  calibration  per (detector, sensor, variable): how often experts confirmed
+               vs rejected that detector's findings there. Derived from the
+               ledger. If analysts keep rejecting spike flags on one sensor,
+               the spike detector becomes stricter *on that sensor*, before it
+               flags anything. This is how "similar mistakes won't happen".
+
+  semantic     the distilled rules (review/knowledge.py). Generalise to new
+               events matching a pattern; may also carry detector parameter
+               overrides or a known correction.
+
+The three tiers produce one `DetectorPolicy`, which the detection tools consult
+per series. The agent never sees the policy and does not need to: memory shapes
+the tools' behaviour underneath the orchestration layer, so a run with memory
+and a run without it call the same tools with the same arguments.
+
+Storage is SQLite. Several analysts at an agency will write to this at once,
+conflicts between reviewers must be queryable, and a single-file database is
+still something an auditor can open. Every adjustment the policy makes is
+recorded as a human-readable note so the run report can say exactly why a
+threshold moved.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import sqlite3
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from review.candidates import AnomalyEvent
+
+DEFAULT_DB = Path("knowledge/memory.sqlite")
+
+# Sources of a decision. Only primary judgements (a person, or the oracle
+# standing in for one) feed calibration; anything the system decided for itself
+# by recalling memory is excluded, or it would learn from its own echoes.
+PRIMARY_SOURCES = ("human", "oracle")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS decisions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id    TEXT    NOT NULL,
+    session_id  TEXT    NOT NULL,
+    reviewer    TEXT    NOT NULL,
+    verdict     TEXT    NOT NULL,
+    reason      TEXT,
+    detector    TEXT    NOT NULL,
+    sensor_id   TEXT    NOT NULL,
+    variable    TEXT    NOT NULL,
+    start_ts    TEXT,
+    end_ts      TEXT,
+    n_points    INTEGER,
+    confidence  REAL,
+    source      TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_decisions_event  ON decisions(event_id);
+CREATE INDEX IF NOT EXISTS ix_decisions_series ON decisions(detector, sensor_id, variable);
+"""
+
+
+@dataclass
+class Recall:
+    """Result of looking an event up in the ledger."""
+
+    verdict: str | None          # "confirmed" | "rejected" | None
+    reviewer: str = ""
+    reason: str = ""
+    decided_at: str = ""
+    n_decisions: int = 0
+    conflict: bool = False       # reviewers disagreed; do not auto-apply
+
+
+# Bounds on how far calibration may move a threshold. Memory may make a detector
+# more or less strict, never disable it and never make it absurd; anything
+# outside these bounds is a job for a rule an expert wrote deliberately.
+_PARAM_BOUNDS = {
+    ("spike", "n_sigma"): (3.5, 10.0),
+    ("flatline", "min_run"): (4, 48),
+    ("drift", "min_offset"): (1.0, 12.0),
+}
+
+# Evidence needed before calibration acts on a series. Below this a rejection
+# rate is noise; above it, a pattern.
+MIN_EVIDENCE = 5
+
+
+@dataclass
+class DetectorPolicy:
+    """Per-series parameter overrides, with the reason for each one."""
+
+    overrides: dict[tuple[str, str, str], dict] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+    def _matching_keys(self, detector: str, sensor_id: str, variable: str):
+        # Broadest first, so the most specific override is applied last and wins.
+        return (
+            (detector, "*", "*"),
+            (detector, "*", variable),
+            (detector, sensor_id, "*"),
+            (detector, sensor_id, variable),
+        )
+
+    def params(self, detector: str, sensor_id: str, variable: str, defaults: dict) -> dict:
+        """Effective parameters for one series: defaults updated by any override."""
+        out = dict(defaults)
+        for key in self._matching_keys(detector, sensor_id, variable):
+            out.update(self.overrides.get(key, {}))
+        return out
+
+    def has_override(self, detector: str, sensor_id: str, variable: str) -> bool:
+        return any(k in self.overrides for k in self._matching_keys(detector, sensor_id, variable))
+
+    def summary(self) -> dict:
+        return {"n_series_adjusted": len(self.overrides), "notes": list(self.notes)}
+
+
+class MemoryStore:
+    """The episodic ledger and everything derived from it."""
+
+    def __init__(self, db_path: Path | str = DEFAULT_DB) -> None:
+        self.path = Path(db_path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.path)
+        self._conn.executescript(_SCHEMA)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    # -- episodic: record and recall ------------------------------------------
+
+    def record(self, event: AnomalyEvent, session_id: str, source: str) -> None:
+        """Append one decision. Never updates -- the ledger is history."""
+        if event.human_verdict not in ("confirmed", "rejected"):
+            return
+        self._conn.execute(
+            """INSERT INTO decisions
+               (event_id, session_id, reviewer, verdict, reason, detector,
+                sensor_id, variable, start_ts, end_ts, n_points, confidence,
+                source, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                event.id, session_id, event.reviewed_by, event.human_verdict,
+                event.human_reason, event.detector, event.sensor_id,
+                event.variable, event.start, event.end, event.n_points,
+                event.confidence, source,
+                _dt.datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+        self._conn.commit()
+
+    def recall(self, event_id: str) -> Recall:
+        """What was previously decided about exactly this event, if anything.
+
+        Only primary decisions count. If reviewers disagreed the recall is
+        marked as a conflict and the caller must not auto-apply it: a
+        disagreement between two analysts is precisely the case that needs a
+        third opinion, not a coin flip on insertion order.
+        """
+        rows = self._conn.execute(
+            """SELECT verdict, reviewer, reason, created_at FROM decisions
+               WHERE event_id = ? AND source IN (?, ?)
+               ORDER BY created_at DESC""",
+            (event_id, *PRIMARY_SOURCES),
+        ).fetchall()
+        if not rows:
+            return Recall(verdict=None)
+        verdicts = {r[0] for r in rows}
+        latest = rows[0]
+        return Recall(
+            verdict=latest[0] if len(verdicts) == 1 else None,
+            reviewer=latest[1],
+            reason=latest[2] or "",
+            decided_at=latest[3],
+            n_decisions=len(rows),
+            conflict=len(verdicts) > 1,
+        )
+
+    def apply_recall(self, events: list[AnomalyEvent]) -> dict:
+        """Settle events the ledger already answers. Runs before any model."""
+        settled = conflicts = 0
+        for e in events:
+            if e.is_settled:
+                continue
+            r = self.recall(e.id)
+            if r.conflict:
+                conflicts += 1
+                e.explanation = (
+                    f"[previous reviewers disagreed on this exact event; "
+                    f"latest: {r.reviewer}] " + (e.explanation or "")
+                )
+                continue
+            if r.verdict is None:
+                continue
+            e.human_verdict = r.verdict
+            e.human_reason = f"[recalled] {r.reason}"
+            e.reviewed_by = f"ledger:{r.reviewer}"
+            e.reviewed_at = r.decided_at
+            settled += 1
+        return {"n_recalled": settled, "n_conflicts": conflicts}
+
+    # -- calibration: derived from the ledger ----------------------------------
+
+    def calibration(self) -> dict[tuple[str, str, str], dict]:
+        """Confirmed/rejected counts per (detector, sensor, variable)."""
+        rows = self._conn.execute(
+            """SELECT detector, sensor_id, variable, verdict, COUNT(*)
+               FROM decisions WHERE source IN (?, ?)
+               GROUP BY detector, sensor_id, variable, verdict""",
+            PRIMARY_SOURCES,
+        ).fetchall()
+        out: dict[tuple[str, str, str], dict] = {}
+        for detector, sensor, variable, verdict, n in rows:
+            key = (detector, sensor, variable)
+            out.setdefault(key, {"confirmed": 0, "rejected": 0})[verdict] = n
+        return out
+
+    def stats(self) -> dict:
+        n, = self._conn.execute("SELECT COUNT(*) FROM decisions").fetchone()
+        reviewers, = self._conn.execute(
+            "SELECT COUNT(DISTINCT reviewer) FROM decisions WHERE source IN (?, ?)",
+            PRIMARY_SOURCES,
+        ).fetchone()
+        sessions, = self._conn.execute(
+            "SELECT COUNT(DISTINCT session_id) FROM decisions"
+        ).fetchone()
+        return {"n_decisions": n, "n_reviewers": reviewers, "n_sessions": sessions}
+
+    # -- policy: what detection should do differently --------------------------
+
+    def build_policy(self, defaults: dict[str, dict], rules=None) -> DetectorPolicy:
+        """Turn calibration and rules into per-series detector parameters.
+
+        Calibration adjusts thresholds in the direction the evidence points and
+        by a bounded amount. Rules may pin parameters explicitly via a
+        `detector_params` field; a rule an expert wrote wins over a statistic.
+
+        Args:
+            defaults: {detector: {param: value}} the tools would otherwise use.
+            rules: iterable of KnowledgeItem (optional).
+        """
+        policy = DetectorPolicy()
+
+        for (detector, sensor, variable), counts in self.calibration().items():
+            n = counts["confirmed"] + counts["rejected"]
+            if n < MIN_EVIDENCE or detector not in defaults:
+                continue
+            reject_rate = counts["rejected"] / n
+            base = defaults[detector]
+            adj: dict = {}
+
+            if detector == "spike" and "n_sigma" in base:
+                if reject_rate >= 0.5:
+                    adj["n_sigma"] = base["n_sigma"] * 1.5
+                elif reject_rate <= 0.1 and n >= 8:
+                    adj["n_sigma"] = base["n_sigma"] * 0.85
+            elif detector == "flatline" and "min_run" in base:
+                if reject_rate >= 0.5:
+                    adj["min_run"] = int(base["min_run"] * 2)
+            elif detector == "drift" and "min_offset" in base:
+                if reject_rate >= 0.5:
+                    adj["min_offset"] = base["min_offset"] * 2.0
+                elif reject_rate <= 0.1 and n >= 8:
+                    adj["min_offset"] = base["min_offset"] * 0.75
+
+            for param, value in list(adj.items()):
+                lo, hi = _PARAM_BOUNDS.get((detector, param), (value, value))
+                adj[param] = type(base[param])(min(hi, max(lo, value)))
+
+            if adj:
+                policy.overrides[(detector, sensor, variable)] = adj
+                what = ", ".join(f"{k} {base[k]} -> {v}" for k, v in adj.items())
+                policy.notes.append(
+                    f"{detector} on {sensor}/{variable}: {what} "
+                    f"(analysts rejected {counts['rejected']} of {n} findings)"
+                )
+
+        for item in rules or []:
+            params = getattr(item, "detector_params", None)
+            scope = getattr(item, "scope", {}) or {}
+            if not params or not scope.get("detector"):
+                continue
+            key = (scope["detector"], scope.get("sensor_id", "*"), scope.get("variable", "*"))
+            policy.overrides.setdefault(key, {}).update(params)
+            policy.notes.append(
+                f"rule '{item.id}' pins {params} for {key[0]} on {key[1]}/{key[2]}"
+            )
+
+        return policy

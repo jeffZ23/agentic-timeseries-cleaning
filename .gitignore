@@ -24,3 +24,7 @@ secrets.*
 # Review artifacts (regenerate with hitl.py --reviewer web)
 review.html
 decisions.json
+data_golden2/
+knowledge_mem/
+knowledge_demo/
+*.sqlite

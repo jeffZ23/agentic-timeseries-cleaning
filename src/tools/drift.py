@@ -58,6 +58,7 @@ def correct_drift(
     flag = session.ensure_flag("drift_corrected")
 
     corrections: list[dict] = []
+    n_series_adjusted = 0
     values = df["value"].to_numpy(dtype=float)
 
     for variable, vblock in df.groupby("variable"):
@@ -90,6 +91,12 @@ def correct_drift(
         trusted = [s for s in ranked[:n_trust] if np.isfinite(drift_score[s])]
 
         for sensor in sensors:
+            # Memory may demand stronger evidence before touching this sensor.
+            p = session.detector_params("drift", sensor, variable, min_offset=min_offset)
+            series_min_offset = float(p["min_offset"])
+            if series_min_offset != min_offset:
+                n_series_adjusted += 1
+
             peers = [s for s in trusted if s != sensor]
             if len(peers) < 2:  # fall back to all peers if trust set too small
                 peers = [s for s in sensors if s != sensor]
@@ -104,7 +111,7 @@ def correct_drift(
             step_offset, cp = _cusum_step(resid, step_min_segment)
             if (
                 cp is not None
-                and abs(step_offset) >= min_offset
+                and abs(step_offset) >= series_min_offset
                 and abs(step_offset) >= step_snr * noise
             ):
                 # A change point says *where* the level shifts, not which side is
@@ -136,7 +143,7 @@ def correct_drift(
 
             destepped = resid - correction
             slope, total = _linear_drift(destepped)
-            if abs(total) >= min_offset and abs(total) >= trend_snr * noise:
+            if abs(total) >= series_min_offset and abs(total) >= trend_snr * noise:
                 t = np.arange(len(destepped), dtype=float)
                 correction += slope * (t - t.mean())
                 applied["trend"] = {"total_drift": round(float(total), 3)}
@@ -169,6 +176,7 @@ def correct_drift(
 
     return {
         "series_corrected": len(corrections),
+        "series_adjusted_by_memory": n_series_adjusted,
         "min_offset": min_offset,
         "corrections": sorted(corrections, key=lambda c: -c["max_correction"]),
     }

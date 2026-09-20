@@ -75,23 +75,34 @@ def detect_outliers(
     n_candidates = 0
     n_spikes = 0
     n_episode_spared = 0
+    n_series_adjusted = 0
     values = df["value"].to_numpy(dtype=float)
 
     for (sensor, variable), pos in session.groups():
+        # Memory may have tightened or loosened this series specifically.
+        p = session.detector_params(
+            "spike", sensor, variable,
+            window=window, n_sigma=n_sigma,
+            episode_min_run=episode_min_run,
+            episode_corroboration=episode_corroboration,
+        )
+        if p["n_sigma"] != n_sigma or p["window"] != window:
+            n_series_adjusted += 1
+
         block = values[pos]
-        if np.isfinite(block).sum() < window:
+        if np.isfinite(block).sum() < p["window"]:
             continue
-        candidate, _ = _hampel(block, window, n_sigma)
+        candidate, _ = _hampel(block, int(p["window"]), float(p["n_sigma"]))
         n_candidates += int(candidate.sum())
 
         confirmed = candidate.copy()
         ts = df.iloc[pos]["timestamp"].to_numpy()
         for start, end in _runs(candidate):
-            if end - start >= episode_min_run:
+            if end - start >= p["episode_min_run"]:
                 frac = elevated_frac.get(variable)
                 if frac is not None:
                     corr = frac.reindex(pd.DatetimeIndex(ts[start:end])).to_numpy()
-                    if np.nanmean(corr) >= episode_corroboration:
+                    if np.nanmean(corr) >= p["episode_corroboration"]:
                         confirmed[start:end] = False  # spare the episode
                         n_episode_spared += end - start
 
@@ -110,6 +121,7 @@ def detect_outliers(
         "candidates": n_candidates,
         "spikes_confirmed": n_spikes,
         "episode_points_spared": n_episode_spared,
+        "series_adjusted_by_memory": n_series_adjusted,
         "converted_to_nan": bool(drop_to_nan),
     }
 
@@ -169,8 +181,12 @@ def detect_flatlines(
     flag = session.ensure_flag("flatline")
 
     n_flat = 0
+    n_series_adjusted = 0
     values = df["value"].to_numpy(dtype=float)
     for (sensor, variable), pos in session.groups():
+        p = session.detector_params("flatline", sensor, variable, min_run=min_run)
+        if p["min_run"] != min_run:
+            n_series_adjusted += 1
         block = values[pos]
         # Consecutive equal within a tight absolute tolerance (NaNs break runs).
         equal = np.isclose(
@@ -179,7 +195,7 @@ def detect_flatlines(
         equal = np.r_[False, equal]
         for start, end in _runs(equal):
             run_len = end - start + 1  # equal[i] compares i to i-1
-            if run_len >= min_run:
+            if run_len >= int(p["min_run"]):
                 abs_idx = pos[start - 1 : end]
                 df.loc[df.index[abs_idx], flag] = True
                 if drop_to_nan:
@@ -192,5 +208,6 @@ def detect_flatlines(
     return {
         "min_run": min_run,
         "flatline_points": n_flat,
+        "series_adjusted_by_memory": n_series_adjusted,
         "converted_to_nan": bool(drop_to_nan),
     }

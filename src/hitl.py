@@ -2,13 +2,20 @@
 
 Runs the full loop on a panel:
 
+  0. remember memory tunes the detectors per series, before they run
   1. scan     deterministic detectors flag suspect cells
   2. group    contiguous flags become reviewable anomaly events
-  3. recall   established knowledge auto-resolves settled questions
+  3. recall   the ledger settles exact repeats; rules settle known patterns
   4. triage   the model explains each event and rates its own certainty
   5. review   an expert (or oracle) adjudicates the ambiguous ones
   6. apply    rejected findings are restored; confirmed ones are repaired
-  7. distill  the expert's reasoning becomes durable knowledge for next time
+  7. learn    decisions go to the ledger; reasoning is distilled into rules
+
+Three memory tiers feed step 0 and step 3 (see review/memory.py):
+  episodic     exact decisions, never asked twice, conflicts surfaced
+  calibration  per-series detector thresholds move toward what experts uphold
+  semantic     distilled rules; only ones upheld by >=3 sessions from >=2
+               reviewers may act without a human
 
 Usage:
     # automated, for experiments -- no human, no API cost
@@ -48,11 +55,22 @@ from review.interface import (
     run_review_session,
 )
 from review.knowledge import KnowledgeBase
+from review.memory import MemoryStore
 from review.webreview import build_review_page, load_decisions
 from review.triage import triage_events
 from tools.session import ORIGINAL_VALUE, CleaningSession
 
 DETECTOR_TO_FLAG = {v: k for k, v in REVIEWABLE_FLAGS.items()}
+
+
+# Baseline detector parameters. Memory adjusts these per series, bounded, in the
+# direction expert decisions point; scan() must use these same values so an
+# override is always a delta from a known starting point.
+DETECTOR_DEFAULTS = {
+    "spike": {"window": 25, "n_sigma": 5.0, "episode_min_run": 3, "episode_corroboration": 0.5},
+    "flatline": {"min_run": 6},
+    "drift": {"min_offset": 2.0},
+}
 
 
 def scan(session: CleaningSession) -> list[dict]:
@@ -65,9 +83,9 @@ def scan(session: CleaningSession) -> list[dict]:
         T.profile_data(session),
         T.standardize_timeline(session, freq="h"),
         T.validate_ranges(session, drop_to_nan=True),
-        T.detect_flatlines(session, min_run=6),
-        T.detect_outliers(session, window=25, n_sigma=5.0),
-        T.correct_drift(session, min_offset=2.0),
+        T.detect_flatlines(session, **DETECTOR_DEFAULTS["flatline"]),
+        T.detect_outliers(session, **DETECTOR_DEFAULTS["spike"]),
+        T.correct_drift(session, **DETECTOR_DEFAULTS["drift"]),
     ]
 
 
@@ -149,6 +167,11 @@ def main() -> None:
     parser.add_argument("--data", default="data")
     parser.add_argument("--knowledge", default="knowledge")
     parser.add_argument(
+        "--memory",
+        default=None,
+        help="SQLite decision ledger (default: <knowledge>/memory.sqlite)",
+    )
+    parser.add_argument(
         "--reviewer", default="oracle", choices=["oracle", "cli", "web"]
     )
     parser.add_argument(
@@ -180,23 +203,39 @@ def main() -> None:
 
     report: dict = {"session_id": session_id, "reviewer": args.reviewer}
 
+    # -- 0. remember: let prior judgement shape detection itself --------------
+    kb = KnowledgeBase(args.knowledge).load()
+    memory = MemoryStore(args.memory or Path(args.knowledge) / "memory.sqlite")
+    policy = memory.build_policy(DETECTOR_DEFAULTS, rules=kb.items)
+    report["memory_before"] = memory.stats()
+    report["policy"] = policy.summary()
+    if policy.overrides:
+        print(f"memory: {len(policy.overrides)} series get adjusted detector thresholds")
+        for note in policy.notes[:6]:
+            print(f"  - {note}")
+
     # -- 1-2. scan and group -------------------------------------------------
     print("scanning panel ...")
     session = CleaningSession.from_csv(str(data / "dirty.csv"))
+    session.policy = policy
     scan(session)
     events = extract_events(session)
     report["events"] = summarize_events(events)
     print(f"  {report['events']['n_events']} anomaly events "
           f"from {report['events']['n_flagged_points']:,} flagged points")
 
-    # -- 3. recall prior knowledge ------------------------------------------
-    kb = KnowledgeBase(args.knowledge).load()
-    recall = kb.apply(events)
+    # -- 3. recall: exact repeats from the ledger, then known patterns -------
+    recalled = memory.apply_recall(events)
+    if recalled["n_recalled"] or recalled["n_conflicts"]:
+        print(f"  ledger: {recalled['n_recalled']} events already decided, "
+              f"{recalled['n_conflicts']} with reviewer disagreement (kept open)")
+    rules = kb.apply(events)
     report["knowledge_before"] = kb.summary()
-    report["auto_resolved"] = recall["n_auto_resolved"]
+    report["recalled"] = recalled
+    report["auto_resolved_by_rules"] = rules["n_auto_resolved"]
     if kb.items:
-        print(f"  knowledge base: {len(kb.items)} items, "
-              f"auto-resolved {recall['n_auto_resolved']} events")
+        print(f"  rules: {len(kb.items)} items, "
+              f"auto-resolved {rules['n_auto_resolved']} events")
 
     # -- 4. triage -----------------------------------------------------------
     open_events = [e for e in events if not e.is_settled]
@@ -245,7 +284,20 @@ def main() -> None:
     out_csv = args.out or str(data / f"cleaned_{tag}.csv")
     session.clean_frame().to_csv(out_csv, index=False)
 
-    # -- 7. distill ----------------------------------------------------------
+    # -- 7. learn: ledger first (deterministic), then distilled rules --------
+    source = "oracle" if isinstance(reviewer, OracleReviewer) else "human"
+    n_recorded = 0
+    for e in events:
+        if e.is_settled and not e.reviewed_by.startswith(("ledger:", "knowledge:")):
+            memory.record(e, session_id, source)
+            n_recorded += 1
+    report["ledger_recorded"] = n_recorded
+    report["memory_after"] = memory.stats()
+    print(f"  ledger: recorded {n_recorded} decisions "
+          f"({report['memory_after']['n_decisions']} total across "
+          f"{report['memory_after']['n_sessions']} sessions)")
+    memory.close()
+
     if provider is not None:
         print("distilling expert reasoning into knowledge ...")
         report["distilled"] = distill_session(events, provider, kb, session_id)

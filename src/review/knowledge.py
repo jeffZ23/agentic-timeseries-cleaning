@@ -56,6 +56,14 @@ class KnowledgeItem:
     author: str = ""
     created: str = ""
     n_supporting: int = 1
+    # Distinct reviewers who have upheld this item. Promotion to `high` -- the
+    # only level allowed to act without a human -- requires agreement across
+    # people, not one analyst repeating themselves.
+    reviewers: list = field(default_factory=list)
+    # Optional explicit detector parameters this rule pins for its scope, e.g.
+    # {"n_sigma": 7.0}. Consumed by memory.DetectorPolicy so a rule can change
+    # what gets *flagged*, not only what gets filtered afterwards.
+    detector_params: dict = field(default_factory=dict)
 
     def matches(self, event: AnomalyEvent) -> bool:
         """Does this item apply to the given event?
@@ -101,7 +109,10 @@ class KnowledgeItem:
             "author": self.author,
             "created": self.created,
             "n_supporting": self.n_supporting,
+            "reviewers": list(self.reviewers),
         }
+        if self.detector_params:
+            front["detector_params"] = self.detector_params
         fm = yaml.safe_dump(front, sort_keys=False).strip()
         return f"---\n{fm}\n---\n\n{self.statement}\n\n{self.rationale}\n"
 
@@ -148,6 +159,8 @@ class KnowledgeBase:
                     author=meta.get("author", ""),
                     created=meta.get("created", ""),
                     n_supporting=int(meta.get("n_supporting", 1)),
+                    reviewers=list(meta.get("reviewers") or ([meta["author"]] if meta.get("author") else [])),
+                    detector_params=dict(meta.get("detector_params") or {}),
                 )
             )
         return self
@@ -164,15 +177,44 @@ class KnowledgeBase:
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / f"{item.id}.md"
 
+        # Merge with prior support for the same item.
+        if item.author and item.author not in item.reviewers:
+            item.reviewers.append(item.author)
         if path.exists():
             existing = next((i for i in self.load().items if i.id == item.id), None)
             if existing:
                 item.n_supporting = existing.n_supporting + item.n_supporting
-                if item.n_supporting >= 3 and item.confidence == "medium":
-                    item.confidence = "high"
+                for r in existing.reviewers:
+                    if r and r not in item.reviewers:
+                        item.reviewers.append(r)
+                if existing.detector_params and not item.detector_params:
+                    item.detector_params = existing.detector_params
 
+        item.confidence = self.earned_confidence(item)
         path.write_text(item.to_markdown())
         return path
+
+    # Promotion thresholds. `high` is the only level that may act on data
+    # without a person in the loop, so it must be earned by repeated,
+    # independent agreement -- never by a model declaring itself sure.
+    HIGH_MIN_SUPPORT = 3
+    HIGH_MIN_REVIEWERS = 2
+
+    @classmethod
+    def earned_confidence(cls, item: "KnowledgeItem") -> str:
+        """Confidence as a function of evidence, ignoring any declared value.
+
+        A single session's judgement can only ever be `medium`, no matter how
+        emphatic the expert or the model was. A wrong `high` rule silently
+        suppresses a whole class of anomaly for every analyst on every future
+        dataset; a redundant question costs thirty seconds.
+        """
+        distinct = len({r for r in item.reviewers if r})
+        if item.n_supporting >= cls.HIGH_MIN_SUPPORT and distinct >= cls.HIGH_MIN_REVIEWERS:
+            return "high"
+        if item.n_supporting >= 1:
+            return "medium"
+        return "low"
 
     # -- application ---------------------------------------------------------
 
@@ -247,6 +289,7 @@ def make_item(
     author: str,
     session_id: str,
     confidence: str = "medium",
+    detector_params: dict | None = None,
 ) -> KnowledgeItem:
     """Construct a knowledge item with provenance filled in."""
     return KnowledgeItem(
@@ -261,4 +304,6 @@ def make_item(
         author=author,
         created=_dt.date.today().isoformat(),
         n_supporting=1,
+        reviewers=[author] if author else [],
+        detector_params=dict(detector_params or {}),
     )

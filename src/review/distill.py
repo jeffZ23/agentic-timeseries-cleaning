@@ -52,12 +52,19 @@ was judged real, that is a sensor_note, not a rule about all spikes.
 4. Prefer few, well-supported items over many speculative ones. Returning an \
 empty array is a valid and often correct answer.
 
+Optionally, when the expert's reasoning implies a detector is tuned wrong for a \
+specific sensor or variable (e.g. "this sensor is just noisier; those aren't \
+spikes"), include "detector_params": an object pinning parameters for the \
+scoped detector. Allowed keys: n_sigma (spike), min_run (flatline), min_offset \
+(drift). This changes what gets flagged next time, not only what gets filtered.
+
 Return ONLY a JSON array. Each object must have: "kind" ("rule"|"sensor_note"), \
 "statement" (one sentence, the claim itself), "scope" (object; may include \
 sensor_id, variable, detector, months as a list of integers, min_points, \
 network_elevated_min), "action" ("suppress"|"confirm"|"advisory"), \
-"confidence" ("high"|"medium"|"low"), "rationale" (why this is justified, \
-citing what the expert said).\
+"rationale" (why this is justified, citing what the expert said), and \
+optionally "detector_params". Do not include a confidence field: confidence is \
+earned by repeated independent confirmation, never declared.\
 """
 
 
@@ -75,6 +82,14 @@ def _extract_json(text: str) -> list[dict]:
     except json.JSONDecodeError:
         return []
 
+
+# Detector parameters a rule may pin, with hard bounds. Memory may make a
+# detector stricter or looser; it may never disable one or set it to nonsense.
+ALLOWED_DETECTOR_PARAMS = {
+    "n_sigma": ("spike", 3.5, 10.0),
+    "min_run": ("flatline", 4, 48),
+    "min_offset": ("drift", 1.0, 12.0),
+}
 
 ALLOWED_SCOPE_KEYS = {
     "sensor_id",
@@ -98,6 +113,21 @@ def _is_safe(item: dict) -> tuple[bool, str]:
         return False, "invalid action"
     if not str(item.get("statement", "")).strip():
         return False, "empty statement"
+    params = item.get("detector_params") or {}
+    if params:
+        if not isinstance(params, dict):
+            return False, "detector_params must be an object"
+        detector = scope.get("detector")
+        if not detector:
+            return False, "detector_params requires scope.detector"
+        for k, v in params.items():
+            if k not in ALLOWED_DETECTOR_PARAMS:
+                return False, f"unknown detector param {k}"
+            owner, lo, hi = ALLOWED_DETECTOR_PARAMS[k]
+            if owner != detector:
+                return False, f"{k} does not belong to detector {detector}"
+            if not isinstance(v, (int, float)) or not (lo <= v <= hi):
+                return False, f"{k}={v} outside safe bounds [{lo}, {hi}]"
     return True, ""
 
 
@@ -119,7 +149,7 @@ def distill_session(
         for e in events
         if e.is_settled
         and e.human_reason
-        and not e.reviewed_by.startswith("knowledge:")
+        and not e.reviewed_by.startswith(("knowledge:", "ledger:"))
     ]
     if not reviewed:
         return {"n_reviewed": 0, "n_items": 0, "items": [], "rejected": []}
@@ -167,7 +197,7 @@ def distill_session(
             rationale=str(raw.get("rationale", "")).strip(),
             author=author,
             session_id=session_id,
-            confidence=raw.get("confidence", "medium"),
+            detector_params=raw.get("detector_params") or {},
         )
         if not dry_run:
             knowledge.add(item)
@@ -179,6 +209,7 @@ def distill_session(
                 "action": item.action,
                 "confidence": item.confidence,
                 "scope": item.scope,
+                "detector_params": item.detector_params,
             }
         )
 
