@@ -17,8 +17,11 @@ knowledge/
 ```
 
 The ledger is the evidence; the markdown files are conclusions distilled from
-it. Calibration (per-series detector thresholds) is not stored at all -- it is
-recomputed from the ledger at the start of every run.
+it. Calibration (detector thresholds) is not stored at all -- it is recomputed
+from the ledger at the start of every run, at four levels: one series (>= 5
+decisions), one sensor across variables, one variable across sensors, and
+network-wide (each >= 10 decisions spanning several sensors/variables). The
+most specific level with enough evidence wins.
 
 ## Format
 

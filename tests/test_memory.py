@@ -273,3 +273,45 @@ def test_confirmations_without_a_written_reason_still_reach_distillation(tmp_pat
     out = distill_session(silent, prov, kb, "s1")
     assert out["n_reviewed"] == 3
     assert prov.user_message.count('"expert_verdict": "confirmed"') == 3
+
+
+# --- calibration levels: broad adjustments need broad evidence --------------
+
+def test_network_wide_calibration_needs_many_sensors_and_then_applies_everywhere(tmp_path):
+    """Seen live: 14 of 15 spike flags confirmed across the whole network, yet
+    no single series reached 5 decisions, so nothing moved. Broad, consistent
+    evidence should loosen the detector network-wide -- but only broad."""
+    mem = MemoryStore(tmp_path / "m.sqlite")
+    defaults = {"spike": {"n_sigma": 5.0}}
+    # 10 confirmations, but all on ONE sensor: not a network pattern
+    for i in range(10):
+        mem.record(_decided(_event(eid=f"a{i}", sensor="S1", variable=["pm25", "no2"][i % 2]),
+                            "confirmed", "jeff"), f"s{i}", "human")
+    pol = mem.build_policy(defaults)
+    assert ("spike", "*", "*") not in pol.overrides, "one sensor is not the network"
+    assert ("spike", "S1", "*") in pol.overrides, "10 decisions over 2 variables is a sensor pattern"
+    assert pol.params("spike", "S9", "pm25", {"n_sigma": 5.0})["n_sigma"] == 5.0
+
+    # spread the same evidence over three sensors -> network-wide
+    mem2 = MemoryStore(tmp_path / "m2.sqlite")
+    for i in range(12):
+        mem2.record(_decided(_event(eid=f"b{i}", sensor=f"S{i % 3}", variable=["pm25", "no2"][i % 2]),
+                             "confirmed", "jeff"), f"s{i}", "human")
+    pol2 = mem2.build_policy(defaults)
+    assert ("spike", "*", "*") in pol2.overrides
+    assert pol2.params("spike", "S9", "pm25", {"n_sigma": 5.0})["n_sigma"] == 4.25
+    assert any("network-wide" in n for n in pol2.notes)
+
+
+def test_specific_series_evidence_overrides_the_network_level(tmp_path):
+    mem = MemoryStore(tmp_path / "m.sqlite")
+    defaults = {"spike": {"n_sigma": 5.0}}
+    for i in range(12):   # network says: detector is right, loosen
+        mem.record(_decided(_event(eid=f"b{i}", sensor=f"S{i % 3}", variable="pm25"),
+                            "confirmed", "jeff"), f"s{i}", "human")
+    for i in range(5):    # but S7/pm25 is a noisy unit: tighten there
+        mem.record(_decided(_event(eid=f"n{i}", sensor="S7", variable="pm25"),
+                            "rejected", "jeff"), f"t{i}", "human")
+    pol = mem.build_policy(defaults)
+    assert pol.params("spike", "S0", "pm25", {"n_sigma": 5.0})["n_sigma"] == 4.25
+    assert pol.params("spike", "S7", "pm25", {"n_sigma": 5.0})["n_sigma"] == 7.5

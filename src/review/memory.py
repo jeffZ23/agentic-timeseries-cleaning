@@ -97,6 +97,48 @@ _PARAM_BOUNDS = {
 MIN_EVIDENCE = 5
 
 
+def _adjust(detector: str, base: dict, counts: dict) -> dict:
+    """One bounded parameter step in the direction the verdicts point.
+
+    Tightening (fewer flags) needs a majority of rejections. Loosening (more
+    flags) is the riskier direction and needs near-unanimous confirmation on
+    a larger sample.
+    """
+    n = counts["confirmed"] + counts["rejected"]
+    if n == 0:
+        return {}
+    reject_rate = counts["rejected"] / n
+    adj: dict = {}
+    if detector == "spike" and "n_sigma" in base:
+        if reject_rate >= 0.5:
+            adj["n_sigma"] = base["n_sigma"] * 1.5
+        elif reject_rate <= 0.1 and n >= 8:
+            adj["n_sigma"] = base["n_sigma"] * 0.85
+    elif detector == "flatline" and "min_run" in base:
+        if reject_rate >= 0.5:
+            adj["min_run"] = int(base["min_run"] * 2)
+    elif detector == "drift" and "min_offset" in base:
+        if reject_rate >= 0.5:
+            adj["min_offset"] = base["min_offset"] * 2.0
+        elif reject_rate <= 0.1 and n >= 8:
+            adj["min_offset"] = base["min_offset"] * 0.75
+    for param, value in list(adj.items()):
+        lo, hi = _PARAM_BOUNDS.get((detector, param), (value, value))
+        adj[param] = type(base[param])(min(hi, max(lo, value)))
+    return adj
+
+
+def _describe_level(key: tuple[str, str, str]) -> str:
+    _, sensor, variable = key
+    if sensor != "*" and variable != "*":
+        return f"on {sensor}/{variable}"
+    if variable == "*" and sensor != "*":
+        return f"on {sensor} (all variables)"
+    if sensor == "*" and variable != "*":
+        return f"on {variable} (all sensors)"
+    return "network-wide"
+
+
 @dataclass
 class DetectorPolicy:
     """Per-series parameter overrides, with the reason for each one."""
@@ -271,6 +313,51 @@ class MemoryStore:
             })
         return out
 
+    def _calibration_levels(self) -> dict[tuple[str, str, str], dict]:
+        """Confirmed/rejected counts at every level that has enough evidence.
+
+        Returns policy keys -- with "*" wildcards for the broader levels --
+        mapped to {"confirmed", "rejected"}. Levels below their evidence or
+        diversity bar are omitted, so callers need not re-check the gates.
+        """
+        rows = self._conn.execute(
+            """SELECT detector, sensor_id, variable, verdict, COUNT(*)
+               FROM decisions WHERE source IN (?, ?)
+               GROUP BY detector, sensor_id, variable, verdict""",
+            PRIMARY_SOURCES,
+        ).fetchall()
+
+        agg: dict[tuple[str, str, str], dict] = {}
+        for detector, sensor, variable, verdict, n in rows:
+            for key in (
+                (detector, sensor, variable),
+                (detector, sensor, "*"),
+                (detector, "*", variable),
+                (detector, "*", "*"),
+            ):
+                a = agg.setdefault(
+                    key, {"confirmed": 0, "rejected": 0, "sensors": set(), "variables": set()}
+                )
+                a[verdict] = a.get(verdict, 0) + n
+                a["sensors"].add(sensor)
+                a["variables"].add(variable)
+
+        out: dict[tuple[str, str, str], dict] = {}
+        for key, a in agg.items():
+            n = a["confirmed"] + a["rejected"]
+            _, sensor, variable = key
+            if sensor != "*" and variable != "*":
+                ok = n >= MIN_EVIDENCE
+            elif variable == "*" and sensor != "*":
+                ok = n >= 2 * MIN_EVIDENCE and len(a["variables"]) >= 2
+            elif sensor == "*" and variable != "*":
+                ok = n >= 2 * MIN_EVIDENCE and len(a["sensors"]) >= 2
+            else:
+                ok = n >= 2 * MIN_EVIDENCE and len(a["sensors"]) >= 3
+            if ok:
+                out[key] = {"confirmed": a["confirmed"], "rejected": a["rejected"]}
+        return out
+
     def stats(self) -> dict:
         n, = self._conn.execute("SELECT COUNT(*) FROM decisions").fetchone()
         reviewers, = self._conn.execute(
@@ -288,8 +375,18 @@ class MemoryStore:
         """Turn calibration and rules into per-series detector parameters.
 
         Calibration adjusts thresholds in the direction the evidence points and
-        by a bounded amount. Rules may pin parameters explicitly via a
-        `detector_params` field; a rule an expert wrote wins over a statistic.
+        by a bounded amount, at four levels of generality:
+
+            (detector, sensor, variable)   >= MIN_EVIDENCE decisions
+            (detector, sensor, *)          >= 2x, spanning >= 2 variables
+            (detector, *, variable)        >= 2x, spanning >= 2 sensors
+            (detector, *, *)               >= 2x, spanning >= 3 sensors
+
+        Broader levels demand more evidence *and* more diversity, so five
+        decisions on one series can never masquerade as a network-wide
+        pattern. The most specific level that qualifies wins for a series.
+        Rules may pin parameters explicitly via `detector_params`; a rule an
+        expert wrote wins over a statistic.
 
         Args:
             defaults: {detector: {param: value}} the tools would otherwise use.
@@ -297,39 +394,22 @@ class MemoryStore:
         """
         policy = DetectorPolicy()
 
-        for (detector, sensor, variable), counts in self.calibration().items():
-            n = counts["confirmed"] + counts["rejected"]
-            if n < MIN_EVIDENCE or detector not in defaults:
+        for key, counts in self._calibration_levels().items():
+            detector = key[0]
+            if detector not in defaults:
                 continue
-            reject_rate = counts["rejected"] / n
+            adj = _adjust(detector, defaults[detector], counts)
+            if not adj:
+                continue
+            policy.overrides[key] = adj
             base = defaults[detector]
-            adj: dict = {}
-
-            if detector == "spike" and "n_sigma" in base:
-                if reject_rate >= 0.5:
-                    adj["n_sigma"] = base["n_sigma"] * 1.5
-                elif reject_rate <= 0.1 and n >= 8:
-                    adj["n_sigma"] = base["n_sigma"] * 0.85
-            elif detector == "flatline" and "min_run" in base:
-                if reject_rate >= 0.5:
-                    adj["min_run"] = int(base["min_run"] * 2)
-            elif detector == "drift" and "min_offset" in base:
-                if reject_rate >= 0.5:
-                    adj["min_offset"] = base["min_offset"] * 2.0
-                elif reject_rate <= 0.1 and n >= 8:
-                    adj["min_offset"] = base["min_offset"] * 0.75
-
-            for param, value in list(adj.items()):
-                lo, hi = _PARAM_BOUNDS.get((detector, param), (value, value))
-                adj[param] = type(base[param])(min(hi, max(lo, value)))
-
-            if adj:
-                policy.overrides[(detector, sensor, variable)] = adj
-                what = ", ".join(f"{k} {base[k]} -> {v}" for k, v in adj.items())
-                policy.notes.append(
-                    f"{detector} on {sensor}/{variable}: {what} "
-                    f"(analysts rejected {counts['rejected']} of {n} findings)"
-                )
+            what = ", ".join(f"{k} {base[k]} -> {v}" for k, v in adj.items())
+            where = _describe_level(key)
+            n = counts["confirmed"] + counts["rejected"]
+            policy.notes.append(
+                f"{detector} {where}: {what} "
+                f"(analysts rejected {counts['rejected']} of {n} findings)"
+            )
 
         for item in rules or []:
             params = getattr(item, "detector_params", None)
