@@ -27,4 +27,4 @@ if [ ! -f "$DATA/dirty.csv" ]; then
 fi
 
 exec python3 src/hitl.py --data "$DATA" --reviewer web --budget 12 \
-  --expert-name "${USER:-expert}" "${EXTRA[@]}"
+  --expert-name "${USER:-expert}" ${EXTRA[@]+"${EXTRA[@]}"}
