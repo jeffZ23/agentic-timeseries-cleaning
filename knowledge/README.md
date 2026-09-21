@@ -11,9 +11,14 @@ session starts from zero and the expert answers the same question forever.
 
 ```
 knowledge/
-  rules/     general patterns that recur across sensors or seasons
-  sensors/   facts about one specific instrument
+  memory.sqlite   the decision ledger: one row per reviewer verdict, append-only
+  rules/          general patterns that recur across sensors or seasons
+  sensors/        facts about one specific instrument
 ```
+
+The ledger is the evidence; the markdown files are conclusions distilled from
+it. Calibration (per-series detector thresholds) is not stored at all -- it is
+recomputed from the ledger at the start of every run.
 
 ## Format
 
@@ -36,6 +41,7 @@ source_session: 20260907T134946
 author: expert
 created: 2026-09-07
 n_supporting: 3
+reviewers: [expert, technician]
 ---
 
 Network-wide PM2.5 elevation in early July is fireworks, not sensor fault.
@@ -53,7 +59,14 @@ event, so it is real signal and must be preserved.
 | `action` | `suppress` auto-dismisses matches, `confirm` auto-accepts, `advisory` only informs the model |
 | `confidence` | only `high` items are allowed to auto-resolve anything |
 | `scope` | which events this applies to — never empty |
-| `n_supporting` | how many times an expert has upheld it; rises to `high` confidence at 3 |
+| `n_supporting` | how many sessions have upheld it |
+| `reviewers` | the distinct people behind those sessions |
+
+Confidence is **earned, never declared**: an item reaches `high` only after
+`n_supporting >= 3` from at least **two distinct reviewers**. A model or a
+single analyst asserting `high` is downgraded to `medium` on write. Items are
+identified by what they do -- `(kind, action, scope)` -- so the same lesson
+phrased differently in two sessions merges into one file with `n_supporting: 2`.
 
 ## Scope keys
 
