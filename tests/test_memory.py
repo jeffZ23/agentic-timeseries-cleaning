@@ -175,3 +175,31 @@ def test_acting_rule_with_no_matching_evidence_is_rejected_but_advisory_passes()
     ok, _ = _verdict_consistency(_rule("confirm", {"detector": "flatline"}), reviewed)
     assert not ok
     assert _verdict_consistency(_rule("advisory", {"detector": "flatline"}), reviewed) == (True, "")
+
+
+# --- identity: agreement must accumulate across different wordings -----------
+
+def test_differently_worded_rules_with_same_behaviour_merge(tmp_path):
+    """Two sessions never phrase a rule identically. If identity followed the
+    wording, n_supporting would be stuck at 1 and `high` unreachable."""
+    kb = KnowledgeBase(tmp_path)
+    kb.add(make_item(kind="rule", statement="Flatline flags are genuine stuck-sensor faults.",
+                     scope={"detector": "flatline"}, action="confirm", rationale="six events",
+                     author="alice", session_id="s1"))
+    kb.add(make_item(kind="rule", statement="A value pinned constant for hours is a real fault.",
+                     scope={"detector": "flatline"}, action="confirm", rationale="two more",
+                     author="bob", session_id="s2"))
+    items = kb.load().items
+    assert len(items) == 1
+    assert items[0].n_supporting == 2 and sorted(items[0].reviewers) == ["alice", "bob"]
+    assert items[0].statement.startswith("Flatline flags"), "first wording must stay stable"
+    assert "two more" in items[0].rationale, "later evidence must be kept"
+
+
+def test_same_scope_opposite_actions_stay_separate(tmp_path):
+    kb = KnowledgeBase(tmp_path)
+    kb.add(make_item(kind="rule", statement="a", scope={"detector": "spike"}, action="confirm",
+                     rationale="", author="alice", session_id="s1"))
+    kb.add(make_item(kind="rule", statement="b", scope={"detector": "spike"}, action="suppress",
+                     rationale="", author="alice", session_id="s2"))
+    assert len(kb.load().items) == 2

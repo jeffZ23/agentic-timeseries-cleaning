@@ -125,6 +125,26 @@ def _slug(text: str, maxlen: int = 48) -> str:
     return s[:maxlen] or "item"
 
 
+def _identity(kind: str, action: str, scope: dict) -> str:
+    """A rule's id is what it *does*, not how it is worded.
+
+    Two sessions that learn "flatline flags are real faults" will phrase it
+    differently every time, so an id derived from the statement would never
+    merge and `n_supporting` could never reach the promotion threshold. Keying
+    on (kind, action, scope) makes independent agreement accumulate.
+    """
+    parts = [kind, action] + [f"{k}={_scope_val(v)}" for k, v in sorted(scope.items())]
+    return _slug("-".join(parts), maxlen=96)
+
+
+def _scope_val(v) -> str:
+    if isinstance(v, float) and v == int(v):
+        v = int(v)                       # 0.0 and 0 are the same scope
+    if isinstance(v, (list, tuple)):
+        return "+".join(str(x) for x in v)
+    return str(v)
+
+
 class KnowledgeBase:
     """Loads, applies, and persists expert knowledge."""
 
@@ -184,6 +204,12 @@ class KnowledgeBase:
             existing = next((i for i in self.load().items if i.id == item.id), None)
             if existing:
                 item.n_supporting = existing.n_supporting + item.n_supporting
+                if existing.statement and existing.statement != item.statement:
+                    also = item.rationale.strip()
+                    item.rationale = existing.rationale.rstrip()
+                    if also:
+                        item.rationale += f"\n\nAlso ({item.source_session}): {also}"
+                    item.statement = existing.statement
                 for r in existing.reviewers:
                     if r and r not in item.reviewers:
                         item.reviewers.append(r)
@@ -293,7 +319,7 @@ def make_item(
 ) -> KnowledgeItem:
     """Construct a knowledge item with provenance filled in."""
     return KnowledgeItem(
-        id=_slug(statement),
+        id=_identity(kind, action, scope),
         kind=kind,
         statement=statement,
         action=action,
