@@ -82,6 +82,10 @@ def main() -> None:
     parser.add_argument("--max-turns", type=int, default=40)
     parser.add_argument("--out", default=None, help="cleaned CSV path (default depends on provider/model)")
     parser.add_argument(
+        "--show-last", action="store_true",
+        help="print the trace and report of the last run for this provider/model; no API call",
+    )
+    parser.add_argument(
         "--knowledge", default=None, metavar="DIR",
         help="apply expert memory from this knowledge dir (calibrated thresholds "
              "+ rules as context). Off by default so model ablations stay comparable.",
@@ -89,6 +93,11 @@ def main() -> None:
     args = parser.parse_args()
 
     data = Path(args.data)
+    tag = f"{args.provider}_{(args.model or 'default').replace('/', '-')}"
+    if args.show_last:
+        _show_last(data / f"agent_run_{tag}.json")
+        return
+
     session = CleaningSession.from_csv(str(data / "dirty.csv"))
     user_message = USER_MESSAGE
     if args.knowledge:
@@ -109,7 +118,6 @@ def main() -> None:
         max_turns=args.max_turns,
     )
 
-    tag = f"{args.provider}_{(args.model or 'default').replace('/', '-')}"
     out_csv = args.out or str(data / f"cleaned_agent_{tag}.csv")
     session.clean_frame().to_csv(out_csv, index=False)
 
@@ -170,6 +178,20 @@ def _attach_memory(session: CleaningSession, knowledge_dir: Path) -> str:
     if advisory:
         parts.append(advisory)
     return "\n\n".join(parts)
+
+
+def _show_last(run_log: Path) -> None:
+    """Replay a saved run: the tool order the agent chose and its report."""
+    if not run_log.exists():
+        raise SystemExit(f"no saved run at {run_log} -- run the agent once first")
+    run = json.loads(run_log.read_text())
+    print(f"=== agent tool-call trace ({run.get('provider')}/{run.get('model') or 'default'}, saved run) ===")
+    for step in run["provenance"]:
+        print(f"[{step['step']}] {step['tool']}({_fmt_params(step['params'])})")
+    print(f"\n=== agent report ===\n{run['report']}\n")
+    u = run.get("usage") or {}
+    if u:
+        print(f"=== usage: {u} ===")
 
 
 def _fmt_params(params: dict) -> str:

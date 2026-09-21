@@ -99,35 +99,33 @@ MIN_EVIDENCE = 5
 
 
 def _adjust(detector: str, base: dict, counts: dict) -> dict:
-    """One bounded parameter step in the direction the verdicts point.
+    """One bounded parameter step in the direction the verdicts justify.
 
-    Tightening (fewer flags) needs a majority of rejections. Loosening (more
-    flags) is the riskier direction and needs near-unanimous confirmation on
-    a larger sample.
+    Calibration only ever TIGHTENS. The ledger contains only readings the
+    detector flagged, and the review queue shows the most extreme of those
+    first; a run of confirmations therefore proves the threshold is not too
+    loose at the extremes -- it says nothing about the marginal readings
+    nobody was shown. (Live check: loosening spike n_sigma 5.0 -> 4.25 after
+    14/15 confirmations added 340 flags, all false.) A rejection, by
+    contrast, is direct evidence that flags at the current threshold are
+    wrong. Loosening is available only through an explicit expert rule with
+    `detector_params`, written for a stated reason.
     """
     n = counts["confirmed"] + counts["rejected"]
     if n == 0:
         return {}
     reject_rate = counts["rejected"] / n
+    if reject_rate < 0.5:
+        return {}
     adj: dict = {}
     if detector == "spike" and "n_sigma" in base:
-        if reject_rate >= 0.5:
-            adj["n_sigma"] = base["n_sigma"] * 1.5
-        elif reject_rate <= 0.1 and n >= 8:
-            adj["n_sigma"] = base["n_sigma"] * 0.85
+        adj["n_sigma"] = base["n_sigma"] * 1.5
     elif detector == "flatline" and "min_run" in base:
-        if reject_rate >= 0.5:
-            adj["min_run"] = int(base["min_run"] * 2)
+        adj["min_run"] = int(base["min_run"] * 2)
     elif detector == "drift" and "min_offset" in base:
-        if reject_rate >= 0.5:
-            adj["min_offset"] = base["min_offset"] * 2.0
-        elif reject_rate <= 0.1 and n >= 8:
-            adj["min_offset"] = base["min_offset"] * 0.75
+        adj["min_offset"] = base["min_offset"] * 2.0
     elif detector == "noise_burst" and "ratio" in base:
-        if reject_rate >= 0.5:
-            adj["ratio"] = base["ratio"] * 1.5
-        elif reject_rate <= 0.1 and n >= 8:
-            adj["ratio"] = base["ratio"] * 0.8
+        adj["ratio"] = base["ratio"] * 1.5
     for param, value in list(adj.items()):
         lo, hi = _PARAM_BOUNDS.get((detector, param), (value, value))
         adj[param] = type(base[param])(min(hi, max(lo, value)))
@@ -380,8 +378,8 @@ class MemoryStore:
     def build_policy(self, defaults: dict[str, dict], rules=None) -> DetectorPolicy:
         """Turn calibration and rules into per-series detector parameters.
 
-        Calibration adjusts thresholds in the direction the evidence points and
-        by a bounded amount, at four levels of generality:
+        Calibration tightens thresholds where analysts have rejected flags, by
+        a bounded amount, at four levels of generality:
 
             (detector, sensor, variable)   >= MIN_EVIDENCE decisions
             (detector, sensor, *)          >= 2x, spanning >= 2 variables

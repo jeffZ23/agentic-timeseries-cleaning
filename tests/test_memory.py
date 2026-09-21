@@ -278,41 +278,49 @@ def test_confirmations_without_a_written_reason_still_reach_distillation(tmp_pat
 # --- calibration levels: broad adjustments need broad evidence --------------
 
 def test_network_wide_calibration_needs_many_sensors_and_then_applies_everywhere(tmp_path):
-    """Seen live: 14 of 15 spike flags confirmed across the whole network, yet
-    no single series reached 5 decisions, so nothing moved. Broad, consistent
-    evidence should loosen the detector network-wide -- but only broad."""
+    """Rejections spread over the network tighten the detector everywhere;
+    the same number on one sensor tightens only that sensor."""
     mem = MemoryStore(tmp_path / "m.sqlite")
     defaults = {"spike": {"n_sigma": 5.0}}
-    # 10 confirmations, but all on ONE sensor: not a network pattern
-    for i in range(10):
+    for i in range(10):   # all on ONE sensor: not a network pattern
         mem.record(_decided(_event(eid=f"a{i}", sensor="S1", variable=["pm25", "no2"][i % 2]),
-                            "confirmed", "jeff"), f"s{i}", "human")
+                            "rejected", "jeff"), f"s{i}", "human")
     pol = mem.build_policy(defaults)
     assert ("spike", "*", "*") not in pol.overrides, "one sensor is not the network"
     assert ("spike", "S1", "*") in pol.overrides, "10 decisions over 2 variables is a sensor pattern"
     assert pol.params("spike", "S9", "pm25", {"n_sigma": 5.0})["n_sigma"] == 5.0
 
-    # spread the same evidence over three sensors -> network-wide
     mem2 = MemoryStore(tmp_path / "m2.sqlite")
-    for i in range(12):
+    for i in range(12):   # spread over three sensors -> network-wide
         mem2.record(_decided(_event(eid=f"b{i}", sensor=f"S{i % 3}", variable=["pm25", "no2"][i % 2]),
-                             "confirmed", "jeff"), f"s{i}", "human")
+                             "rejected", "jeff"), f"s{i}", "human")
     pol2 = mem2.build_policy(defaults)
     assert ("spike", "*", "*") in pol2.overrides
-    assert pol2.params("spike", "S9", "pm25", {"n_sigma": 5.0})["n_sigma"] == 4.25
+    assert pol2.params("spike", "S9", "pm25", {"n_sigma": 5.0})["n_sigma"] == 7.5
     assert any("network-wide" in n for n in pol2.notes)
 
 
-def test_specific_series_evidence_overrides_the_network_level(tmp_path):
+def test_confirmations_never_loosen_a_detector(tmp_path):
+    """Seen live: 14/15 confirmed spikes loosened n_sigma 5.0 -> 4.25 and every
+    added flag was false. The queue shows the extremes; confirming them says
+    nothing about the marginal readings nobody saw."""
     mem = MemoryStore(tmp_path / "m.sqlite")
-    defaults = {"spike": {"n_sigma": 5.0}}
-    for i in range(50):   # network says: detector is right, loosen
-        mem.record(_decided(_event(eid=f"b{i}", sensor=f"S{i % 3}", variable="pm25"),
+    for i in range(30):
+        mem.record(_decided(_event(eid=f"c{i}", sensor=f"S{i % 3}", variable="pm25"),
                             "confirmed", "jeff"), f"s{i}", "human")
-    for i in range(5):    # but S7/pm25 is a noisy unit: tighten there
-                          # (5 of 55 network-wide is still <= 10% rejected)
-        mem.record(_decided(_event(eid=f"n{i}", sensor="S7", variable="pm25"),
-                            "rejected", "jeff"), f"t{i}", "human")
-    pol = mem.build_policy(defaults)
-    assert pol.params("spike", "S0", "pm25", {"n_sigma": 5.0})["n_sigma"] == 4.25
-    assert pol.params("spike", "S7", "pm25", {"n_sigma": 5.0})["n_sigma"] == 7.5
+    pol = mem.build_policy({"spike": {"n_sigma": 5.0}, "drift": {"min_offset": 2.0}})
+    assert pol.overrides == {}, f"confirmations moved a threshold: {pol.notes}"
+
+
+def test_an_expert_rule_pin_beats_the_statistic(tmp_path):
+    mem = MemoryStore(tmp_path / "m.sqlite")
+    for i in range(12):   # network says: too many false spikes -> 7.5 everywhere
+        mem.record(_decided(_event(eid=f"b{i}", sensor=f"S{i % 3}", variable="pm25"),
+                            "rejected", "jeff"), f"s{i}", "human")
+    kb = KnowledgeBase(tmp_path)
+    kb.add(make_item(kind="sensor_note", statement="S7 is a reference-grade unit",
+                     scope={"detector": "spike", "sensor_id": "S7"}, action="advisory",
+                     rationale="", author="jeff", session_id="s1", detector_params={"n_sigma": 4.0}))
+    pol = mem.build_policy({"spike": {"n_sigma": 5.0}}, rules=kb.load().items)
+    assert pol.params("spike", "S0", "pm25", {"n_sigma": 5.0})["n_sigma"] == 7.5
+    assert pol.params("spike", "S7", "pm25", {"n_sigma": 5.0})["n_sigma"] == 4.0

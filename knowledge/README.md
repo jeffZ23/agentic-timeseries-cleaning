@@ -21,7 +21,10 @@ it. Calibration (detector thresholds) is not stored at all -- it is recomputed
 from the ledger at the start of every run, at four levels: one series (>= 5
 decisions), one sensor across variables, one variable across sensors, and
 network-wide (each >= 10 decisions spanning several sensors/variables). The
-most specific level with enough evidence wins.
+most specific level with enough evidence wins. Calibration only ever
+*tightens* (a majority of rejections): the ledger holds only what was flagged,
+so confirmations cannot speak for the marginal readings nobody saw. Loosening
+a detector requires a rule with an explicit `detector_params` pin.
 
 ## Format
 
