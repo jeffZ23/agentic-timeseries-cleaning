@@ -306,10 +306,11 @@ def test_network_wide_calibration_needs_many_sensors_and_then_applies_everywhere
 def test_specific_series_evidence_overrides_the_network_level(tmp_path):
     mem = MemoryStore(tmp_path / "m.sqlite")
     defaults = {"spike": {"n_sigma": 5.0}}
-    for i in range(12):   # network says: detector is right, loosen
+    for i in range(50):   # network says: detector is right, loosen
         mem.record(_decided(_event(eid=f"b{i}", sensor=f"S{i % 3}", variable="pm25"),
                             "confirmed", "jeff"), f"s{i}", "human")
     for i in range(5):    # but S7/pm25 is a noisy unit: tighten there
+                          # (5 of 55 network-wide is still <= 10% rejected)
         mem.record(_decided(_event(eid=f"n{i}", sensor="S7", variable="pm25"),
                             "rejected", "jeff"), f"t{i}", "human")
     pol = mem.build_policy(defaults)
