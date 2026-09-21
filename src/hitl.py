@@ -296,11 +296,19 @@ def main() -> None:
     print(f"  ledger: recorded {n_recorded} decisions "
           f"({report['memory_after']['n_decisions']} total across "
           f"{report['memory_after']['n_sessions']} sessions)")
-    memory.close()
 
     if provider is not None:
         print("distilling expert reasoning into knowledge ...")
-        report["distilled"] = distill_session(events, provider, kb, session_id)
+        # Give the distiller the ledger's view of these series from earlier
+        # sessions, so it can tell a recurring pattern from a one-off.
+        reviewed_now = [e for e in events if e.is_settled
+                        and not e.reviewed_by.startswith(("ledger:", "knowledge:"))]
+        history = memory.history_digest(reviewed_now, exclude_session=session_id)
+        if history:
+            print(f"  ledger digest: {len(history)} series with prior decisions")
+        report["distilled"] = distill_session(
+            events, provider, kb, session_id, history=history
+        )
         print(f"  learned {report['distilled']['n_items']} items "
               f"({len(report['distilled']['rejected'])} rejected as unsafe)")
         for item in report["distilled"]["items"]:
@@ -311,6 +319,7 @@ def main() -> None:
     run_log = data / f"hitl_run_{session_id}.json"
     run_log.write_text(json.dumps(report, indent=2, default=str))
 
+    memory.close()
     print(f"\nwrote cleaned panel to {out_csv}")
     print(f"wrote run log to {run_log}")
 

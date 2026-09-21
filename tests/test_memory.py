@@ -203,3 +203,61 @@ def test_same_scope_opposite_actions_stay_separate(tmp_path):
     kb.add(make_item(kind="rule", statement="b", scope={"detector": "spike"}, action="suppress",
                      rationale="", author="alice", session_id="s2"))
     assert len(kb.load().items) == 2
+
+
+# --- ledger digest feeds distillation ---------------------------------------
+
+from review.distill import distill_session
+
+
+class _CapturingProvider:
+    """Records the prompt it is given and proposes nothing. No API calls."""
+    def __init__(self): self.system = self.user_message = None
+    def complete(self, *, system, user_message):
+        self.system, self.user_message = system, user_message
+        return "[]"
+
+
+def test_history_digest_summarises_prior_sessions_only(tmp_path):
+    mem = MemoryStore(tmp_path / "m.sqlite")
+    # two earlier sessions, two reviewers, on SUB002/no2 drift
+    mem.record(_decided(_event(eid="a", detector="drift", sensor="SUB002", variable="no2"),
+                        "rejected", "alice", "tracks neighbours"), "s1", "human")
+    mem.record(_decided(_event(eid="b", detector="drift", sensor="SUB002", variable="no2"),
+                        "confirmed", "bob", "recalibrated in March"), "s2", "human")
+    # the current session's row must be excluded, and so must system echoes
+    mem.record(_decided(_event(eid="c", detector="drift", sensor="SUB002", variable="no2"),
+                        "rejected", "carol"), "s3", "human")
+    mem.record(_decided(_event(eid="d", detector="drift", sensor="SUB002", variable="no2"),
+                        "rejected", "ledger:alice"), "s0", "recall")
+
+    now = [_event(eid="c", detector="drift", sensor="SUB002", variable="no2"),
+           _event(eid="z", detector="spike", sensor="URB001", variable="pm25")]  # no history
+    digest = mem.history_digest(now, exclude_session="s3")
+
+    assert len(digest) == 1, "series without prior decisions must not appear"
+    d = digest[0]
+    assert (d["detector"], d["sensor"], d["variable"]) == ("drift", "SUB002", "no2")
+    assert d["confirmed"] == 1 and d["rejected"] == 1
+    assert d["n_sessions"] == 2 and d["reviewers"] == ["alice", "bob"]
+    assert set(d["example_reasons"]) == {"tracks neighbours", "recalibrated in March"}
+
+
+def test_distillation_prompt_carries_the_ledger_digest(tmp_path):
+    kb = KnowledgeBase(tmp_path)
+    prov = _CapturingProvider()
+    reviewed = [_decided(_event(eid="e1", detector="drift", sensor="SUB002", variable="no2"),
+                         "rejected", "carol", "siting difference")]
+    history = [{"detector": "drift", "sensor": "SUB002", "variable": "no2",
+                "confirmed": 1, "rejected": 1, "n_sessions": 2,
+                "reviewers": ["alice", "bob"], "example_reasons": ["tracks neighbours"]}]
+
+    out = distill_session(reviewed, prov, kb, "s3", history=history)
+
+    assert out["n_history_series"] == 1
+    assert "prior_history" in prov.user_message
+    assert '"n_sessions": 2' in prov.user_message and "tracks neighbours" in prov.user_message
+    assert "prior_history" in prov.system, "the model must be told how to weigh history"
+    # and without history the section is simply absent
+    distill_session(reviewed, prov, kb, "s3")
+    assert "prior_history" not in prov.user_message

@@ -60,6 +60,12 @@ automatically, so check the direction before you write it.
 was judged real, that is a sensor_note, not a rule about all spikes.
 4. Prefer few, well-supported items over many speculative ones. Returning an \
 empty array is a valid and often correct answer.
+5. If a "prior_history" section is supplied, it summarises what experts decided \
+in EARLIER sessions about the same series. Use it: prior decisions count toward \
+the "appeared more than once" requirement, and a rule supported by several \
+sessions is more valuable than one supported by a single session. But if the \
+history and this session's verdicts point in different directions for a scope, \
+that scope is unsettled -- write "advisory", never "confirm" or "suppress".
 
 Optionally, when the expert's reasoning implies a detector is tuned wrong for a \
 specific sensor or variable (e.g. "this sensor is just noisier; those aren't \
@@ -180,12 +186,19 @@ def distill_session(
     knowledge: KnowledgeBase,
     session_id: str,
     dry_run: bool = False,
+    history: list[dict] | None = None,
 ) -> dict:
     """Convert reviewed events into persisted knowledge items.
 
     Only events a human actually ruled on are used; auto-resolved ones carry no
     new information. Items failing the safety checks are recorded as rejected
     rather than silently dropped, so the failure mode stays visible.
+
+    `history` is the ledger digest from `MemoryStore.history_digest`: prior
+    decisions on the same series from earlier sessions. It lets the model
+    generalise from the full record instead of one session's slice. The
+    consistency guard still checks a rule's direction against THIS session's
+    verdicts only, so a rule must be grounded in what was just reviewed.
     """
     reviewed = [
         e
@@ -215,17 +228,23 @@ def distill_session(
         indent=1,
     )
 
-    text = provider.complete(
-        system=DISTILL_SYSTEM,
-        user_message=(
-            f"An expert reviewed {len(reviewed)} anomalies in this session. "
-            f"Extract durable knowledge:\n\n{payload}"
-        ),
+    user_message = (
+        f"An expert reviewed {len(reviewed)} anomalies in this session. "
+        f"Extract durable knowledge:\n\n{payload}"
     )
+    if history:
+        user_message += (
+            f"\n\nprior_history -- decisions from earlier sessions on the same "
+            f"series ({len(history)} series with a record):\n"
+            + json.dumps(history, indent=1)
+        )
+
+    text = provider.complete(system=DISTILL_SYSTEM, user_message=user_message)
 
     author = next((e.reviewed_by for e in reviewed if e.reviewed_by), "expert")
     kept: list[dict] = []
     rejected: list[dict] = []
+    n_history = len(history or [])
 
     for raw in _extract_json(text):
         ok, why = _is_safe(raw)
@@ -262,6 +281,7 @@ def distill_session(
 
     return {
         "n_reviewed": len(reviewed),
+        "n_history_series": n_history,
         "n_items": len(kept),
         "items": kept,
         "rejected": rejected,

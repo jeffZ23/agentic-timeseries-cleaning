@@ -227,6 +227,50 @@ class MemoryStore:
             out.setdefault(key, {"confirmed": 0, "rejected": 0})[verdict] = n
         return out
 
+    def history_digest(
+        self, events: list[AnomalyEvent], exclude_session: str = "", max_reasons: int = 3
+    ) -> list[dict]:
+        """What earlier sessions decided about the series touched by `events`.
+
+        Distillation otherwise sees only one session's slice of evidence and
+        cannot notice that a pattern has recurred across months. This returns,
+        per (detector, sensor, variable) present in `events`, the prior
+        confirmed/rejected counts, how many sessions and reviewers they span,
+        and a few distinct reasons -- compact enough to ride in the same prompt.
+        Only primary decisions count, and the current session is excluded so
+        evidence is never counted twice.
+        """
+        keys = sorted({(e.detector, e.sensor_id, e.variable) for e in events})
+        out: list[dict] = []
+        for detector, sensor, variable in keys:
+            rows = self._conn.execute(
+                """SELECT verdict, reviewer, session_id, reason FROM decisions
+                   WHERE detector = ? AND sensor_id = ? AND variable = ?
+                     AND source IN (?, ?) AND session_id != ?
+                   ORDER BY created_at DESC""",
+                (detector, sensor, variable, *PRIMARY_SOURCES, exclude_session),
+            ).fetchall()
+            if not rows:
+                continue
+            reasons: list[str] = []
+            for _, _, _, reason in rows:
+                r = (reason or "").strip()
+                if r and r not in reasons:
+                    reasons.append(r)
+                if len(reasons) >= max_reasons:
+                    break
+            out.append({
+                "detector": detector,
+                "sensor": sensor,
+                "variable": variable,
+                "confirmed": sum(r[0] == "confirmed" for r in rows),
+                "rejected": sum(r[0] == "rejected" for r in rows),
+                "n_sessions": len({r[2] for r in rows}),
+                "reviewers": sorted({r[1] for r in rows}),
+                "example_reasons": reasons,
+            })
+        return out
+
     def stats(self) -> dict:
         n, = self._conn.execute("SELECT COUNT(*) FROM decisions").fetchone()
         reviewers, = self._conn.execute(
