@@ -204,12 +204,26 @@ scan → group → recall → triage → review → apply → distill
 7. **distill** — the expert's reasoning becomes durable knowledge in `knowledge/`
 
 ```bash
+# an analyst's whole session in one command: scan, review in the browser,
+# then the agent applies, remembers and learns. Memory accumulates in knowledge/.
+./review.sh                       # data_golden, LLM explains each flag
+./review.sh data_golden2          # another dataset
+./review.sh --no-llm              # free: deterministic explanations, no distillation
+
+# the same, spelled out
+python src/hitl.py --data data_golden --reviewer web --expert-name jeffrey
+
+# hand-off mode: write the page now, replay the exported decisions later
+python src/hitl.py --data data_golden --reviewer web --offline
+python src/hitl.py --data data_golden --decisions ~/Downloads/decisions.json
+
 # automated, for experiments — no human, no API cost
 python src/hitl.py --reviewer oracle --no-triage
-
-# full loop with a real expert at the terminal
-python src/hitl.py --reviewer cli --provider anthropic
 ```
+
+The web page is served on loopback by the pipeline itself; clicking **Finish
+review** posts the decisions straight back and the run continues in-process.
+Nothing leaves the machine.
 
 ### Why events, not cells
 

@@ -247,6 +247,59 @@ def build_review_page(
     return str(path)
 
 
+def serve_and_wait(html_path: str, open_browser: bool = True) -> dict[str, dict]:
+    """Serve the review page locally and block until the expert finishes.
+
+    The page POSTs its decisions to `/decisions`; this returns them in the same
+    shape `load_decisions` produces, so the pipeline continues in-process with
+    no file handling by the reviewer. Loopback only -- nothing leaves the
+    machine.
+    """
+    import http.server
+    import threading
+    import webbrowser
+
+    html = Path(html_path).read_bytes()
+    result: dict = {}
+    done = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):  # keep the terminal for the pipeline's own output
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+        def do_POST(self):
+            if self.path != "/decisions":
+                self.send_response(404); self.end_headers(); return
+            n = int(self.headers.get("Content-Length", 0))
+            raw = json.loads(self.rfile.read(n) or b"{}")
+            entries = raw.get("decisions", raw) if isinstance(raw, dict) else raw
+            result.update({d["id"]: d for d in entries if d.get("verdict")})
+            self.send_response(200); self.end_headers()
+            done.set()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    print(f"\n  review page: {url}")
+    print("  decide each flagged event in the browser, then click 'Finish review'.")
+    print("  (waiting -- Ctrl-C to abandon this session)")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        done.wait()
+    finally:
+        server.shutdown()
+    return result
+
+
 def load_decisions(path: str) -> dict[str, dict]:
     """Read a decisions file exported by the review page."""
     raw = json.loads(Path(path).read_text())
@@ -361,7 +414,7 @@ textarea.req{border-color:var(--critical)}
   <div><h1>Sensor data review</h1><div class="sub" id="summary"></div></div>
   <div class="spacer"></div>
   <div class="progress"><div class="bar"><i id="fill"></i></div><span id="prog"></span></div>
-  <button class="export" id="export" title="Download your decisions as a file">Finish &amp; export</button>
+  <button class="export" id="export" title="Send your decisions back to the pipeline">Finish review</button>
 </div></header>
 
 <main>
@@ -557,10 +610,25 @@ document.addEventListener("keydown",ev=>{
 const io=new IntersectionObserver(es=>{es.forEach(x=>{if(x.isIntersecting)cursor=+x.target.dataset.idx;});},{rootMargin:"-40% 0px -55% 0px"});
 new MutationObserver(()=>document.querySelectorAll(".card").forEach(c=>io.observe(c))).observe(document.getElementById("cards"),{childList:true});
 
-document.getElementById("export").onclick=()=>{
+document.getElementById("export").onclick=async()=>{
   const out={session_id:SESSION,reviewed_at:new Date().toISOString(),reviewer:"expert(web)",
     decisions:Object.values(decisions).filter(d=>d.verdict!=="skipped")};
-  const blob=new Blob([JSON.stringify(out,null,2)],{type:"application/json"});
+  const body=JSON.stringify(out,null,2);
+  if(location.protocol==="http:"){
+    // Served by the pipeline itself: hand the decisions straight back to it.
+    const btn=document.getElementById("export"); btn.disabled=true; btn.textContent="Sending…";
+    try{
+      const r=await fetch("/decisions",{method:"POST",headers:{"Content-Type":"application/json"},body});
+      if(!r.ok) throw new Error(r.status);
+      btn.textContent="Done — back to the terminal";
+      document.getElementById("intro").innerHTML=
+        "<strong>Thanks.</strong> Your "+out.decisions.length+" decisions were handed to the pipeline. "+
+        "It is now applying them, recording them, and distilling what you taught it. You can close this tab.";
+      window.scrollTo({top:0,behavior:"smooth"});
+    }catch(err){ btn.disabled=false; btn.textContent="Retry send"; alert("Could not reach the pipeline ("+err+"). Is the terminal still running?"); }
+    return;
+  }
+  const blob=new Blob([body],{type:"application/json"});
   const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download="decisions.json"; a.click();
 };
 render();

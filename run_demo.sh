@@ -72,7 +72,7 @@ python3 src/evaluate.py --data "$DATA"
 if [ "$OPEN_WEB" = 1 ]; then
   banner "7. expert review page"
   python3 src/hitl.py --data "$DATA" --knowledge "$KNOW" \
-    --reviewer web --no-triage --budget 12 --review-out review.html | tail -3
+    --reviewer web --no-triage --budget 12 --review-out review.html --offline | tail -3
   command -v open >/dev/null && open review.html || echo "  open review.html in a browser"
 fi
 

@@ -56,7 +56,7 @@ from review.interface import (
 )
 from review.knowledge import KnowledgeBase
 from review.memory import MemoryStore
-from review.webreview import build_review_page, load_decisions
+from review.webreview import build_review_page, serve_and_wait, load_decisions
 from review.triage import triage_events
 from tools.session import ORIGINAL_VALUE, CleaningSession
 
@@ -172,7 +172,9 @@ def main() -> None:
         help="SQLite decision ledger (default: <knowledge>/memory.sqlite)",
     )
     parser.add_argument(
-        "--reviewer", default="oracle", choices=["oracle", "cli", "web"]
+        "--reviewer", default="web", choices=["web", "cli", "oracle"],
+        help="web: review in the browser (default); cli: in the terminal; "
+             "oracle: simulated expert from the defect log (benchmarks only)",
     )
     parser.add_argument(
         "--decisions",
@@ -180,6 +182,10 @@ def main() -> None:
         help="apply decisions.json exported from the web review page",
     )
     parser.add_argument("--review-out", default="review.html")
+    parser.add_argument("--offline", action="store_true",
+                        help="web: write the page and exit instead of waiting for the review")
+    parser.add_argument("--no-browser", action="store_true",
+                        help="web: do not auto-open the page (print the URL only)")
     parser.add_argument("--expert-name", default="expert")
     parser.add_argument("--oracle-accuracy", type=float, default=1.0)
     parser.add_argument("--oracle-seed", type=int, default=0)
@@ -252,15 +258,18 @@ def main() -> None:
     print(f"presenting {len(queue)} events for review ...")
 
     if args.reviewer == "web" and not args.decisions:
-        # Generate the page and stop. The expert reviews at their own pace and
-        # exports decisions.json; rerunning with --decisions resumes the loop.
         path = build_review_page(session, queue, args.review_out, session_id)
-        print(f"\n  wrote review page to {path}")
-        print("  open it in a browser, review, then click 'Export decisions'.")
-        print(f"  resume with:  python src/hitl.py --reviewer web --decisions decisions.json")
-        return
-
-    if args.decisions:
+        if args.offline:
+            # Hand-off mode: the expert reviews later, elsewhere, and the
+            # exported decisions.json is replayed with --decisions.
+            print(f"\n  wrote review page to {path}")
+            print("  open it in a browser, review, then click 'Finish review' to download decisions.json.")
+            print(f"  resume with:  python src/hitl.py --data {args.data} --decisions decisions.json")
+            return
+        # Default: serve the page, wait for the expert, continue in-process.
+        decided = serve_and_wait(path, open_browser=not args.no_browser)
+        reviewer = FileReviewer(decided, reviewer_name=args.expert_name)
+    elif args.decisions:
         reviewer = FileReviewer(load_decisions(args.decisions), reviewer_name=args.expert_name)
     elif args.reviewer == "cli":
         reviewer = CLIReviewer(args.expert_name)
@@ -312,7 +321,11 @@ def main() -> None:
         print(f"  learned {report['distilled']['n_items']} items "
               f"({len(report['distilled']['rejected'])} rejected as unsafe)")
         for item in report["distilled"]["items"]:
+            sub = "rules" if item["kind"] == "rule" else "sensors"
             print(f"    [{item['action']}] {item['statement']}")
+            print(f"        -> {Path(args.knowledge) / sub / (item['id'] + '.md')}")
+        for rej in report["distilled"]["rejected"]:
+            print(f"    [rejected] {rej['statement'][:70]} -- {rej['reason']}")
 
     report["provenance"] = session.history()
     report["events_detail"] = [e.to_dict() for e in events]
@@ -320,8 +333,15 @@ def main() -> None:
     run_log.write_text(json.dumps(report, indent=2, default=str))
 
     memory.close()
-    print(f"\nwrote cleaned panel to {out_csv}")
-    print(f"wrote run log to {run_log}")
+    kdir = Path(args.knowledge)
+    print(f"\nwhere this session went:")
+    print(f"  cleaned data   {out_csv}")
+    print(f"  your decisions {kdir / 'memory.sqlite'}  "
+          f"({report['memory_after']['n_decisions']} total across "
+          f"{report['memory_after']['n_sessions']} sessions)")
+    print(f"  learned rules  {kdir / 'rules'}/  and  {kdir / 'sensors'}/")
+    print(f"  full run log   {run_log}")
+    print("run this command again and the events you decided will not be asked twice.")
 
 
 if __name__ == "__main__":
