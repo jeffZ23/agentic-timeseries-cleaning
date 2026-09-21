@@ -261,7 +261,7 @@ def main() -> None:
         return
 
     if args.decisions:
-        reviewer = FileReviewer(load_decisions(args.decisions))
+        reviewer = FileReviewer(load_decisions(args.decisions), reviewer_name=args.expert_name)
     elif args.reviewer == "cli":
         reviewer = CLIReviewer(args.expert_name)
     else:
