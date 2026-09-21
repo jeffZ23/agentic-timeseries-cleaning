@@ -139,3 +139,39 @@ def test_rule_detector_params_reach_the_policy(tmp_path):
     pol = mem.build_policy({"spike": {"n_sigma": 5.0}}, rules=kb.load().items)
     assert pol.params("spike", "S1", "pm25", {"n_sigma": 5.0})["n_sigma"] == 7.0
     assert pol.params("spike", "S2", "pm25", {"n_sigma": 5.0})["n_sigma"] == 5.0
+
+
+# --- distillation: action must agree with the evidence ----------------------
+
+from review.distill import _verdict_consistency
+
+
+def _rule(action, scope=None):
+    return make_item(kind="rule", statement="s", scope=scope or {"detector": "impossible"},
+                     action=action, rationale="", author="alice", session_id="s1")
+
+
+def test_suppress_rule_contradicting_confirmed_flags_is_rejected():
+    """The exact failure from the first live run: 'these are genuine faults'
+    tagged suppress, which would auto-dismiss flags the expert confirmed."""
+    reviewed = [_decided(_event(eid=f"e{i}", detector="impossible"), "confirmed", "alice") for i in range(3)]
+    ok, why = _verdict_consistency(_rule("suppress"), reviewed)
+    assert not ok and "should be 'confirm'" in why
+
+
+def test_confirm_rule_contradicting_rejected_flags_is_rejected():
+    reviewed = [_decided(_event(eid=f"e{i}", detector="impossible"), "rejected", "alice") for i in range(3)]
+    ok, why = _verdict_consistency(_rule("confirm"), reviewed)
+    assert not ok and "should be 'suppress'" in why
+
+
+def test_action_matching_the_evidence_passes():
+    reviewed = [_decided(_event(eid=f"e{i}", detector="impossible"), "rejected", "alice") for i in range(3)]
+    assert _verdict_consistency(_rule("suppress"), reviewed) == (True, "")
+
+
+def test_acting_rule_with_no_matching_evidence_is_rejected_but_advisory_passes():
+    reviewed = [_decided(_event(eid="e1", detector="spike"), "confirmed", "alice")]
+    ok, _ = _verdict_consistency(_rule("confirm", {"detector": "flatline"}), reviewed)
+    assert not ok
+    assert _verdict_consistency(_rule("advisory", {"detector": "flatline"}), reviewed) == (True, "")

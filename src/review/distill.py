@@ -43,10 +43,19 @@ Safety requirements, which matter more than coverage:
 1. NEVER write a rule broader than the evidence supports. Every rule must be \
 scoped by some combination of sensor_id, variable, detector, months, \
 min_points, or network_elevated_min. A rule with an empty scope is forbidden.
-2. Only propose action "suppress" (auto-dismiss future matches) or "confirm" \
-(auto-accept) when the expert's reasoning was unambiguous AND the pattern \
-appeared more than once. Otherwise use "advisory", which informs future \
-reasoning without acting on its own.
+2. The "action" field says what the system should do with FUTURE FLAGS that \
+match this rule. It must agree with what the expert decided about the flags \
+that support it. Exactly one of:
+   - "confirm"  = the expert CONFIRMED these flags were real faults. Future \
+matching flags are auto-accepted as faults and the readings removed.
+   - "suppress" = the expert REJECTED these flags as false alarms; the readings \
+were real data. Future matching flags are auto-dismissed and the readings kept. \
+("suppress" suppresses the FLAG, never the readings.)
+   - "advisory" = informs future reasoning without acting on its own.
+   Use "confirm" or "suppress" only when the expert's verdict was unambiguous \
+AND the pattern appeared more than once; otherwise "advisory". A rule whose \
+action contradicts the expert's verdicts on its supporting events is rejected \
+automatically, so check the direction before you write it.
 3. Do not restate a single incident as a general law. If one spike on one day \
 was judged real, that is a sensor_note, not a rule about all spikes.
 4. Prefer few, well-supported items over many speculative ones. Returning an \
@@ -131,6 +140,40 @@ def _is_safe(item: dict) -> tuple[bool, str]:
     return True, ""
 
 
+def _verdict_consistency(item, reviewed: list[AnomalyEvent]) -> tuple[bool, str]:
+    """Reject a rule whose action points the opposite way from the evidence.
+
+    The first live run produced a rule reading "impossible-value flags ... are
+    genuine faults" tagged `suppress` -- which would have taught the system to
+    *dismiss* exactly the flags the expert had confirmed. Prompt wording helps,
+    but a wrong direction here silently inverts a class of decisions, so the
+    direction is checked against the expert's own verdicts on the events the
+    rule matches rather than trusted from the model.
+    """
+    if item.action == "advisory":
+        return True, ""
+    matched = [e for e in reviewed if item.matches(e)]
+    if not matched:
+        # Nothing to check against; the rule would have no evidentiary basis
+        # for acting on its own, so it may inform but not act.
+        return False, "acting rule matches none of the reviewed events"
+    confirmed = sum(e.human_verdict == "confirmed" for e in matched)
+    rejected = sum(e.human_verdict == "rejected" for e in matched)
+    if item.action == "confirm" and rejected > confirmed:
+        return False, (
+            f"action 'confirm' but experts rejected {rejected} of {len(matched)} "
+            "matching flags (should be 'suppress')"
+        )
+    if item.action == "suppress" and confirmed > rejected:
+        return False, (
+            f"action 'suppress' but experts confirmed {confirmed} of {len(matched)} "
+            "matching flags (should be 'confirm')"
+        )
+    if confirmed == rejected:
+        return False, "experts split evenly on matching flags; rule may not act"
+    return True, ""
+
+
 def distill_session(
     events: list[AnomalyEvent],
     provider: LLMProvider,
@@ -199,6 +242,10 @@ def distill_session(
             session_id=session_id,
             detector_params=raw.get("detector_params") or {},
         )
+        ok, why = _verdict_consistency(item, reviewed)
+        if not ok:
+            rejected.append({"statement": item.statement, "reason": why})
+            continue
         if not dry_run:
             knowledge.add(item)
         kept.append(
