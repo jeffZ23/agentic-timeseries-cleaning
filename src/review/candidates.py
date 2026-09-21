@@ -33,6 +33,8 @@ REVIEWABLE_FLAGS = {
     "flag_impossible": "impossible",
     "flag_spike": "spike",
     "flag_flatline": "flatline",
+    "flag_noise_burst": "noise_burst",
+    "flag_inconsistent": "inconsistent",
     "flag_drift_corrected": "drift",
 }
 
@@ -50,6 +52,10 @@ DETECTOR_PRIORS = {
     "sentinel": 0.99,
     "impossible": 0.95,
     "flatline": 0.70,
+    # A physical identity (PM2.5 is part of PM10) is violated; only the blame
+    # assignment between the two channels carries uncertainty.
+    "inconsistent": 0.85,
+    "noise_burst": 0.65,
     "spike": 0.60,
     "drift": 0.50,
 }

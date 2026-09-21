@@ -101,6 +101,45 @@ def build_tool_specs(session: CleaningSession) -> list[ToolSpec]:
             ),
         ),
         ToolSpec(
+            name="detect_noise_bursts",
+            description=(
+                "Flag sustained spans where one sensor's hour-to-hour scatter is "
+                "several times its own normal noise floor -- degraded precision. "
+                "Each reading is in range and near the local median, so no "
+                "threshold sees it; only the variance does. Spans where the whole "
+                "network gets noisier together (weather) are spared. Default "
+                "repair smooths the span rather than deleting it, because the "
+                "signal is still there under the noise. Run BEFORE "
+                "detect_outliers, otherwise the spike filter shreds the burst "
+                "into hundreds of point removals."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "ratio": {
+                        "type": "number",
+                        "description": "Local robust sigma / series noise floor needed to count as a burst.",
+                        "default": 3.0,
+                    },
+                    "min_run": {
+                        "type": "integer",
+                        "description": "Minimum consecutive hours above ratio.",
+                        "default": 24,
+                    },
+                    "repair": {
+                        "type": "string",
+                        "enum": ["smooth", "nan", "flag"],
+                        "description": "smooth = rolling median over the burst; nan = remove for imputation; flag = mark only.",
+                        "default": "smooth",
+                    },
+                },
+                "required": [],
+            },
+            run=lambda ratio=3.0, min_run=24, repair="smooth": T.detect_noise_bursts(
+                session, ratio=ratio, min_run=min_run, repair=repair
+            ),
+        ),
+        ToolSpec(
             name="detect_outliers",
             description=(
                 "Flag transient spikes with a robust Hampel filter, while "
@@ -142,6 +181,44 @@ def build_tool_specs(session: CleaningSession) -> list[ToolSpec]:
                 episode_min_run=episode_min_run,
                 episode_corroboration=episode_corroboration,
                 drop_to_nan=drop_to_nan,
+            ),
+        ),
+        ToolSpec(
+            name="check_consistency",
+            description=(
+                "Flag hours where two variables on the SAME instrument violate a "
+                "physical identity -- currently PM2.5 <= PM10 (fine particles are "
+                "a subset of total particles). Neither reading is out of range or "
+                "unusual on its own; the fault is only visible across channels. "
+                "The channel that disagrees more with the other sensors at that "
+                "hour is blamed and removed; the other is left alone. Run after "
+                "the single-series detectors so isolated spikes are not "
+                "double-counted."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "rel_tol": {
+                        "type": "number",
+                        "description": "Relative slack on the inequality (instrument noise).",
+                        "default": 0.05,
+                    },
+                    "abs_tol": {
+                        "type": "number",
+                        "description": "Absolute slack in the variable's units.",
+                        "default": 1.0,
+                    },
+                    "min_run": {
+                        "type": "integer",
+                        "description": "Consecutive violating hours required; 1 catches everything.",
+                        "default": 1,
+                    },
+                    "drop_to_nan": _BOOL_DROP,
+                },
+                "required": [],
+            },
+            run=lambda rel_tol=0.05, abs_tol=1.0, min_run=1, drop_to_nan=True: T.check_consistency(
+                session, rel_tol=rel_tol, abs_tol=abs_tol, min_run=min_run, drop_to_nan=drop_to_nan
             ),
         ),
         ToolSpec(

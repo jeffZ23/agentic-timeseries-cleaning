@@ -19,7 +19,7 @@ AGENT LAYER    any LLM, tool-calling loop  (src/agent.py + src/llm/)
                profiles data, decides which tools to run and in what order,
                emits a natural-language cleaning report
       | calls
-TOOL LAYER     8 deterministic tools  (src/tools/)
+TOOL LAYER     10 deterministic tools (src/tools/)
                profile_data, standardize_timeline, validate_ranges,
                detect_flatlines, detect_outliers, correct_drift,
                impute_gaps, visualize
@@ -41,7 +41,7 @@ does not read the benchmark's answer key.
 ## Status
 
 - [x] **Data layer** — generator, defect injection, verification suite (15 checks)
-- [x] **Tool layer** — 8 deterministic tools + expert-pipeline baseline
+- [x] **Tool layer** — 10 deterministic tools + expert-pipeline baseline
 - [x] **Agent loop** — model-agnostic; verified live with Claude Opus 4.8
 - [x] **Evaluation harness** — repair RMSE + episode preservation, baselines
 - [x] **Visualization** — tool + diagnostic figures
@@ -113,10 +113,17 @@ Eight deterministic tools the agent orchestrates. Each mutates a shared
 | `standardize_timeline` | snap-to-grid, median dedup, reindex | jitter, out-of-order, duplicates, DST |
 | `validate_ranges` | physical range + sentinel rules | impossible values, sentinel codes |
 | `detect_flatlines` | exact-repeat runs | stuck sensors |
+| `detect_noise_bursts` | rolling MAD of second differences vs seasonal noise floor, network-spared | degraded precision (variance, not level) |
 | `detect_outliers` | Hampel filter + **episode guard** | spikes (preserving real episodes) |
+| `check_consistency` | physical identities across channels (PM2.5 ≤ PM10), blame by network deviation | one faulty channel of a two-channel instrument |
 | `correct_drift` | **cross-sensor** two-pass robust reference + CUSUM | linear drift, step recalibration, unit switch |
 | `impute_gaps` | gap-length-aware interpolation / climatology | missing, outages |
 | `visualize` | matplotlib before/after with flags | reporting |
+
+Together the detectors cover the standard anomaly taxonomy: **point** (range,
+sentinel), **contextual** in time (Hampel), across the network (drift, episode
+guard) and across channels (consistency), and **collective** (flatline, drift
+span, noise burst).
 
 The underlying methods are standard and citable (Hampel filter, MAD scaling,
 CUSUM change-point detection, diurnal climatology), but they are **implemented
@@ -430,7 +437,7 @@ src/signals.py    clean signal generation (physics)
 src/defects.py    defect injection + ground-truth logging
 src/generate.py   CLI orchestrator, writes benchmark artifacts
 src/verify.py     generator checks + diagnostic figures
-src/tools/        the 8 deterministic cleaning tools + CleaningSession
+src/tools/        the 10 deterministic cleaning tools + CleaningSession
 src/llm/          provider abstraction (anthropic, openai/local) + tool schemas
 src/agent.py      the LLM agent loop
 src/hitl.py       human-in-the-loop loop: remember -> scan -> recall -> triage -> review -> apply -> learn

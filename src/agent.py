@@ -52,6 +52,10 @@ plausible readings; the fault only shows up against its neighbours. Correct \
 drift conservatively -- a false correction is worse than a missed one.
 - Match imputation to gap length. Short gaps interpolate well; multi-day outages \
 do not and should use climatology or be left missing.
+- Not every fault is a wrong value. Degraded precision shows up as variance, \
+not level (detect_noise_bursts, run before the spike filter); a physically \
+impossible relation between two channels of one instrument (PM2.5 above PM10) \
+shows up only across variables (check_consistency).
 
 Workflow: start by calling profile_data to understand the panel. Reason about \
 which defect families are present and how severe. Call the cleaning tools in a \

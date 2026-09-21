@@ -90,6 +90,7 @@ _PARAM_BOUNDS = {
     ("spike", "n_sigma"): (3.5, 10.0),
     ("flatline", "min_run"): (4, 48),
     ("drift", "min_offset"): (1.0, 12.0),
+    ("noise_burst", "ratio"): (2.0, 6.0),
 }
 
 # Evidence needed before calibration acts on a series. Below this a rejection
@@ -122,6 +123,11 @@ def _adjust(detector: str, base: dict, counts: dict) -> dict:
             adj["min_offset"] = base["min_offset"] * 2.0
         elif reject_rate <= 0.1 and n >= 8:
             adj["min_offset"] = base["min_offset"] * 0.75
+    elif detector == "noise_burst" and "ratio" in base:
+        if reject_rate >= 0.5:
+            adj["ratio"] = base["ratio"] * 1.5
+        elif reject_rate <= 0.1 and n >= 8:
+            adj["ratio"] = base["ratio"] * 0.8
     for param, value in list(adj.items()):
         lo, hi = _PARAM_BOUNDS.get((detector, param), (value, value))
         adj[param] = type(base[param])(min(hi, max(lo, value)))

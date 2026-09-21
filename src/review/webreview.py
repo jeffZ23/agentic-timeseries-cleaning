@@ -122,6 +122,8 @@ _DETECTOR_PLAIN = {
     "impossible": "impossible value",
     "spike": "sudden jump",
     "flatline": "stuck reading",
+    "noise_burst": "unusually jittery readings",
+    "inconsistent": "fine particles exceed total particles",
     "drift": "drifting away from neighbours",
 }
 

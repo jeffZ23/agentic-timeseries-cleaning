@@ -71,7 +71,7 @@ Optionally, when the expert's reasoning implies a detector is tuned wrong for a 
 specific sensor or variable (e.g. "this sensor is just noisier; those aren't \
 spikes"), include "detector_params": an object pinning parameters for the \
 scoped detector. Allowed keys: n_sigma (spike), min_run (flatline), min_offset \
-(drift). This changes what gets flagged next time, not only what gets filtered.
+(drift), ratio (noise_burst). This changes what gets flagged next time, not only what gets filtered.
 
 Return ONLY a JSON array. Each object must have: "kind" ("rule"|"sensor_note"), \
 "statement" (one sentence, the claim itself), "scope" (object; may include \
@@ -104,6 +104,7 @@ ALLOWED_DETECTOR_PARAMS = {
     "n_sigma": ("spike", 3.5, 10.0),
     "min_run": ("flatline", 4, 48),
     "min_offset": ("drift", 1.0, 12.0),
+    "ratio": ("noise_burst", 2.0, 6.0),
 }
 
 ALLOWED_SCOPE_KEYS = {

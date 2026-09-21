@@ -69,6 +69,7 @@ DETECTOR_TO_FLAG = {v: k for k, v in REVIEWABLE_FLAGS.items()}
 DETECTOR_DEFAULTS = {
     "spike": {"window": 25, "n_sigma": 5.0, "episode_min_run": 3, "episode_corroboration": 0.5},
     "flatline": {"min_run": 6},
+    "noise_burst": {"ratio": 3.0, "min_run": 24},
     "drift": {"min_offset": 2.0},
 }
 
@@ -84,7 +85,9 @@ def scan(session: CleaningSession) -> list[dict]:
         T.standardize_timeline(session, freq="h"),
         T.validate_ranges(session, drop_to_nan=True),
         T.detect_flatlines(session, **DETECTOR_DEFAULTS["flatline"]),
+        T.detect_noise_bursts(session, **DETECTOR_DEFAULTS["noise_burst"]),
         T.detect_outliers(session, **DETECTOR_DEFAULTS["spike"]),
+        T.check_consistency(session),
         T.correct_drift(session, **DETECTOR_DEFAULTS["drift"]),
     ]
 

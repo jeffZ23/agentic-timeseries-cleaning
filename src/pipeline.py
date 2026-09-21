@@ -25,8 +25,10 @@ import pandas as pd
 
 from tools import (
     CleaningSession,
+    check_consistency,
     correct_drift,
     detect_flatlines,
+    detect_noise_bursts,
     detect_outliers,
     impute_gaps,
     profile_data,
@@ -43,7 +45,9 @@ def run_pipeline(session: CleaningSession) -> list[dict]:
         standardize_timeline(session, freq="h"),
         validate_ranges(session, drop_to_nan=True),
         detect_flatlines(session, min_run=6),
+        detect_noise_bursts(session, ratio=3.0, min_run=24),
         detect_outliers(session, window=25, n_sigma=5.0),
+        check_consistency(session),
         correct_drift(session, min_offset=2.0),
         impute_gaps(session, short_gap_max=6, long_gap_max=24 * 7),
     ]

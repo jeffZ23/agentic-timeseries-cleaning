@@ -29,6 +29,8 @@ from tools.profiling import profile_data  # noqa: E402
 from tools.temporal import standardize_timeline  # noqa: E402
 from tools.validation import validate_ranges  # noqa: E402
 from tools.outliers import detect_outliers, detect_flatlines  # noqa: E402
+from tools.noise import detect_noise_bursts  # noqa: E402
+from tools.consistency import check_consistency  # noqa: E402
 from tools.drift import correct_drift  # noqa: E402
 from tools.imputation import impute_gaps  # noqa: E402
 from tools.viz import visualize  # noqa: E402
@@ -40,6 +42,8 @@ __all__ = [
     "validate_ranges",
     "detect_outliers",
     "detect_flatlines",
+    "detect_noise_bursts",
+    "check_consistency",
     "correct_drift",
     "impute_gaps",
     "visualize",

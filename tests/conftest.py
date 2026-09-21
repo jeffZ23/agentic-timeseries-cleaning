@@ -23,7 +23,7 @@ SENSORS = ["S1", "S2", "S3", "S4"]
 HOURS = 24 * 10
 
 
-def smooth_panel(variable: str = "pm25", base: float = 12.0, seed: int = 0) -> pd.DataFrame:
+def smooth_panel(variable: str = "pm25", base: float = 12.0, seed: int = 0, hours: int = HOURS) -> pd.DataFrame:
     """Four sensors sharing one diurnal signal, plus tiny independent noise.
 
     Deterministic and gentle on purpose: the only excursions that exist are the
@@ -31,12 +31,12 @@ def smooth_panel(variable: str = "pm25", base: float = 12.0, seed: int = 0) -> p
     positive rather than an artifact of the fixture.
     """
     rng = np.random.default_rng(seed)
-    t = pd.date_range("2024-06-01", periods=HOURS, freq="h")
-    hours = t.hour.to_numpy()
-    shared = base + 3.0 * np.sin(2 * np.pi * (hours - 6) / 24)
+    t = pd.date_range("2024-06-01", periods=hours, freq="h")
+    hour_of_day = t.hour.to_numpy()
+    shared = base + 3.0 * np.sin(2 * np.pi * (hour_of_day - 6) / 24)
     frames = []
     for i, s in enumerate(SENSORS):
-        values = shared * (1.0 + 0.05 * i) + rng.normal(0, 0.25, HOURS)
+        values = shared * (1.0 + 0.05 * i) + rng.normal(0, 0.25, hours)
         frames.append(
             pd.DataFrame(
                 {

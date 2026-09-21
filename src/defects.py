@@ -448,7 +448,16 @@ def inject_noise_bursts(df, groups, cfg, rng, logger) -> None:
         start = int(rng.integers(0, len(positions) - duration))
         window = positions[start : start + duration]
         current = df.iloc[window]["value"].to_numpy()
-        sigma = np.nanstd(current) * rng.uniform(2.5, 5.0)
+        # Precision loss inflates the instrument's own high-frequency noise,
+        # not the signal's range: scale by the native hour-to-hour jitter
+        # (robust, from first differences), not by the window's std -- the
+        # latter includes the diurnal swing and produces physically impossible
+        # values that range validation removes before any variance method
+        # could see a burst.
+        native = 1.4826 * np.nanmedian(np.abs(np.diff(current))) / np.sqrt(2.0)
+        if not np.isfinite(native) or native <= 0:
+            native = 0.05 * max(np.nanstd(current), 1e-6)
+        sigma = native * rng.uniform(4.0, 8.0)
         _apply(
             df,
             window,

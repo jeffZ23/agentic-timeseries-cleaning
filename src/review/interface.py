@@ -46,6 +46,17 @@ DETECTOR_TO_DEFECTS = {
     },
     # A degraded-precision burst presents as a cluster of spike-like excursions.
     "spike": {"spike", "noise_burst"},
+    # And conversely a dense cluster of spikes reads as inflated variance.
+    "noise_burst": {"noise_burst", "spike"},
+    # PM2.5 > PM10 is produced by any value fault on either channel.
+    "inconsistent": {
+        "spike",
+        "noise_burst",
+        "drift_linear",
+        "drift_step",
+        "impossible_value",
+        "unit_switch",
+    },
     "flatline": {"flatline"},
     # A unit switch reads as a large sustained offset against peers.
     "drift": {"drift_linear", "drift_step", "unit_switch"},
