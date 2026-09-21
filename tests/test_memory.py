@@ -261,3 +261,15 @@ def test_distillation_prompt_carries_the_ledger_digest(tmp_path):
     # and without history the section is simply absent
     distill_session(reviewed, prov, kb, "s3")
     assert "prior_history" not in prov.user_message
+
+
+def test_confirmations_without_a_written_reason_still_reach_distillation(tmp_path):
+    """Seen live: an analyst removed 22 flags without typing reasons and the
+    distiller saw none of them. A verdict is evidence even when silent."""
+    kb = KnowledgeBase(tmp_path)
+    prov = _CapturingProvider()
+    silent = [_decided(_event(eid=f"e{i}", detector="flatline"), "confirmed", "jeff", reason="")
+              for i in range(3)]
+    out = distill_session(silent, prov, kb, "s1")
+    assert out["n_reviewed"] == 3
+    assert prov.user_message.count('"expert_verdict": "confirmed"') == 3

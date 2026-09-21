@@ -200,11 +200,14 @@ def distill_session(
     consistency guard still checks a rule's direction against THIS session's
     verdicts only, so a rule must be grounded in what was just reviewed.
     """
+    # Every decision a person made this session is evidence, with or without a
+    # written reason: twelve silent confirmations of flatline flags say as much
+    # about flatlines as one annotated rejection says about that sensor.
     reviewed = [
         e
         for e in events
         if e.is_settled
-        and e.human_reason
+        and e.human_verdict in ("confirmed", "rejected")
         and not e.reviewed_by.startswith(("knowledge:", "ledger:"))
     ]
     if not reviewed:
@@ -221,7 +224,7 @@ def distill_session(
                 "evidence": e.evidence,
                 "agent_said": e.explanation,
                 "expert_verdict": e.human_verdict,
-                "expert_reason": e.human_reason,
+                "expert_reason": e.human_reason or "(no reason given)",
             }
             for e in reviewed
         ],
