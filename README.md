@@ -177,6 +177,12 @@ python src/agent.py --provider openai --model llama-3.3-70b \
 Outputs are tagged by provider and model, so `evaluate.py` picks up each run as
 its own row — a model ablation requires no extra plumbing.
 
+By default the agent runs on stock detector thresholds so that model ablations
+stay comparable. Pass `--knowledge knowledge` to give it the same expert memory
+the HITL loop uses: calibrated per-series thresholds are applied inside the
+tools, and distilled rules are added to its prompt as context. The fixed
+`pipeline.py` never reads memory — it is the control.
+
 ## Human-in-the-loop review
 
 `src/hitl.py` runs the loop that makes the agent irreplaceable: it reviews its

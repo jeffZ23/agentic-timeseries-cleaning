@@ -24,6 +24,8 @@ import json
 from pathlib import Path
 
 from llm import build_tool_specs, make_provider
+from review.knowledge import KnowledgeBase
+from review.memory import MemoryStore
 from tools.session import CleaningSession
 
 SYSTEM_PROMPT = """\
@@ -75,10 +77,18 @@ def main() -> None:
     parser.add_argument("--thinking-budget", type=int, default=0, help="Anthropic extended-thinking tokens (0=off)")
     parser.add_argument("--max-turns", type=int, default=40)
     parser.add_argument("--out", default=None, help="cleaned CSV path (default depends on provider/model)")
+    parser.add_argument(
+        "--knowledge", default=None, metavar="DIR",
+        help="apply expert memory from this knowledge dir (calibrated thresholds "
+             "+ rules as context). Off by default so model ablations stay comparable.",
+    )
     args = parser.parse_args()
 
     data = Path(args.data)
     session = CleaningSession.from_csv(str(data / "dirty.csv"))
+    user_message = USER_MESSAGE
+    if args.knowledge:
+        user_message = _attach_memory(session, Path(args.knowledge))
     tool_specs = build_tool_specs(session)
 
     provider = make_provider(
@@ -90,7 +100,7 @@ def main() -> None:
 
     result = provider.run(
         system=SYSTEM_PROMPT,
-        user_message=USER_MESSAGE,
+        user_message=user_message,
         tools=tool_specs,
         max_turns=args.max_turns,
     )
@@ -124,6 +134,38 @@ def main() -> None:
         )
     )
     print(f"\nwrote cleaned panel to {out_csv} and run log to {run_log}")
+
+
+def _attach_memory(session: CleaningSession, knowledge_dir: Path) -> str:
+    """Give the agent the same memory the HITL loop uses.
+
+    Two channels, matching hitl.py: calibrated per-series thresholds go to the
+    tools through `session.policy` (deterministic, the agent cannot override
+    them by accident), and the distilled rules go to the model as context so
+    its reasoning and report reflect what the agency's experts have decided.
+    """
+    from hitl import DETECTOR_DEFAULTS
+
+    kb = KnowledgeBase(knowledge_dir).load()
+    memory = MemoryStore(knowledge_dir / "memory.sqlite")
+    policy = memory.build_policy(DETECTOR_DEFAULTS, rules=kb.items)
+    memory.close()
+    session.policy = policy
+
+    parts = [USER_MESSAGE]
+    if policy.notes:
+        print(f"memory: {len(policy.overrides)} series get adjusted detector thresholds")
+        for note in policy.notes[:6]:
+            print(f"  - {note}")
+        parts.append(
+            "Detector thresholds have already been adjusted per series from past "
+            "expert review (applied inside the tools automatically):\n"
+            + "\n".join(f"- {n}" for n in policy.notes)
+        )
+    advisory = kb.advisory_context()
+    if advisory:
+        parts.append(advisory)
+    return "\n\n".join(parts)
 
 
 def _fmt_params(params: dict) -> str:
