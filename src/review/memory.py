@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -173,13 +174,46 @@ class DetectorPolicy:
         return {"n_series_adjusted": len(self.overrides), "notes": list(self.notes)}
 
 
+class _LockedConnection:
+    """A SQLite connection shared safely across threads.
+
+    The web application runs detection on a worker thread while HTTP handlers
+    answer on others, so one connection is genuinely shared. SQLite's
+    same-thread guard exists to catch *unsynchronised* sharing; opting out of it
+    without serialising access would be the real bug, so every statement here
+    goes through one lock.
+    """
+
+    def __init__(self, path) -> None:
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._lock = threading.RLock()
+
+    def execute(self, *a, **kw):
+        # Rows are materialised inside the lock: a cursor read after release
+        # would touch the connection from an unsynchronised thread.
+        with self._lock:
+            return self._conn.execute(*a, **kw).fetchall()
+
+    def executescript(self, *a, **kw):
+        with self._lock:
+            return self._conn.executescript(*a, **kw)
+
+    def commit(self):
+        with self._lock:
+            return self._conn.commit()
+
+    def close(self):
+        with self._lock:
+            return self._conn.close()
+
+
 class MemoryStore:
     """The episodic ledger and everything derived from it."""
 
     def __init__(self, db_path: Path | str = DEFAULT_DB) -> None:
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.path)
+        self._conn = _LockedConnection(self.path)
         self._conn.executescript(_SCHEMA)
 
     def close(self) -> None:
@@ -207,6 +241,47 @@ class MemoryStore:
         )
         self._conn.commit()
 
+    def record_point(self, point, session_id: str, source: str) -> None:
+        """Append one point-level label.
+
+        Points and segments share one ledger deliberately: an auditor asking
+        "what has anyone ever decided about this gauge?" should get a single
+        answer, not two partial ones. `n_points = 1` marks a point decision.
+        """
+        if point.label not in ("anomaly", "normal"):
+            return
+        self._conn.execute(
+            """INSERT INTO decisions
+               (event_id, session_id, reviewer, verdict, reason, detector,
+                sensor_id, variable, start_ts, end_ts, n_points, confidence,
+                source, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (point.id, session_id, point.labeled_by or "unknown",
+             "confirmed" if point.label == "anomaly" else "rejected",
+             point.label_reason, point.detector, point.sensor_id, point.variable,
+             point.timestamp, point.timestamp, 1, point.confidence, source,
+             _dt.datetime.now().isoformat(timespec="seconds")),
+        )
+        self._conn.commit()
+
+    def record_adjustment(self, adj, session_id: str, source: str) -> None:
+        """Append one segment-level calibration decision."""
+        if adj.label not in ("adjust", "leave"):
+            return
+        self._conn.execute(
+            """INSERT INTO decisions
+               (event_id, session_id, reviewer, verdict, reason, detector,
+                sensor_id, variable, start_ts, end_ts, n_points, confidence,
+                source, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (adj.id, session_id, adj.labeled_by or "unknown",
+             "confirmed" if adj.label == "adjust" else "rejected",
+             adj.label_reason, adj.detector, adj.sensor_id, adj.variable,
+             adj.start, adj.end, adj.n_points, adj.confidence, source,
+             _dt.datetime.now().isoformat(timespec="seconds")),
+        )
+        self._conn.commit()
+
     def recall(self, event_id: str) -> Recall:
         """What was previously decided about exactly this event, if anything.
 
@@ -220,7 +295,7 @@ class MemoryStore:
                WHERE event_id = ? AND source IN (?, ?)
                ORDER BY created_at DESC""",
             (event_id, *PRIMARY_SOURCES),
-        ).fetchall()
+        )
         if not rows:
             return Recall(verdict=None)
         verdicts = {r[0] for r in rows}
@@ -266,7 +341,7 @@ class MemoryStore:
                FROM decisions WHERE source IN (?, ?)
                GROUP BY detector, sensor_id, variable, verdict""",
             PRIMARY_SOURCES,
-        ).fetchall()
+        )
         out: dict[tuple[str, str, str], dict] = {}
         for detector, sensor, variable, verdict, n in rows:
             key = (detector, sensor, variable)
@@ -295,7 +370,7 @@ class MemoryStore:
                      AND source IN (?, ?) AND session_id != ?
                    ORDER BY created_at DESC""",
                 (detector, sensor, variable, *PRIMARY_SOURCES, exclude_session),
-            ).fetchall()
+            )
             if not rows:
                 continue
             reasons: list[str] = []
@@ -329,7 +404,7 @@ class MemoryStore:
                FROM decisions WHERE source IN (?, ?)
                GROUP BY detector, sensor_id, variable, verdict""",
             PRIMARY_SOURCES,
-        ).fetchall()
+        )
 
         agg: dict[tuple[str, str, str], dict] = {}
         for detector, sensor, variable, verdict, n in rows:
@@ -363,14 +438,14 @@ class MemoryStore:
         return out
 
     def stats(self) -> dict:
-        n, = self._conn.execute("SELECT COUNT(*) FROM decisions").fetchone()
+        n, = self._conn.execute("SELECT COUNT(*) FROM decisions")[0]
         reviewers, = self._conn.execute(
             "SELECT COUNT(DISTINCT reviewer) FROM decisions WHERE source IN (?, ?)",
             PRIMARY_SOURCES,
-        ).fetchone()
+        )[0]
         sessions, = self._conn.execute(
             "SELECT COUNT(DISTINCT session_id) FROM decisions"
-        ).fetchone()
+        )[0]
         return {"n_decisions": n, "n_reviewers": reviewers, "n_sessions": sessions}
 
     # -- policy: what detection should do differently --------------------------

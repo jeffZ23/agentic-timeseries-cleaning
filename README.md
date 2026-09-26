@@ -72,6 +72,30 @@ and **physical-consistency constraints** (PM10 >= PM2.5, NO2/O3 titration). The
 **episode-vs-fault** distinction (preserving real haze episodes a threshold would
 delete) is the headline example.
 
+## The application
+
+A local web application is the primary interface. It covers the whole workflow,
+not just review:
+
+```bash
+python src/hydro_fetch.py --out data_hydro    # real USGS gauge data
+python src/app.py --data data_hydro           # then open http://127.0.0.1:8000
+```
+
+Four numbered steps, in plain language for an analyst who is not a programmer:
+
+| Step | What it shows |
+|---|---|
+| **1 · The data** | Which gauges, what they measure, how complete the record is |
+| **2 · Find problems** | Runs the checks; reports what each one found. Nothing is changed yet |
+| **3 · Review findings** | One reading at a time, with the evidence and a chart, confirm or reject |
+| **4 · What it learned** | Every decision, who made it, and the thresholds they moved |
+
+It runs on the Python standard library alone -- no web framework -- and talks to
+nothing outside the machine. That is deliberate: this is meant for staff at an
+agency where installing packages needs approval and data must not leave the
+workstation.
+
 ## Quickstart
 
 The whole workflow, one command:

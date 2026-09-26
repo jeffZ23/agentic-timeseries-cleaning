@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gauge data review</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <span class="brand">Gauge data review</span>
+  <span class="dataset-chip" id="dataset-chip">loading…</span>
+  <div class="spacer"></div>
+  <nav class="steps" id="steps" aria-label="Workflow">
+    <button data-view="overview"    aria-current="true"><span class="num">1</span>The data</button>
+    <button data-view="run"><span class="num">2</span>Find problems</button>
+    <button data-view="review"><span class="num">3</span>Review findings</button>
+    <button data-view="memory"><span class="num">4</span>What it learned</button>
+  </nav>
+</header>
+
+<main>
+  <!-- 1. THE DATA ------------------------------------------------------- -->
+  <section class="view active" id="view-overview">
+    <div class="panel">
+      <h2>What you are working with</h2>
+      <p class="muted small" id="ov-source">Loading…</p>
+      <div class="tiles" id="ov-tiles"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Monitoring stations</h2>
+      <p class="muted small">Listed in order down the river. Each station is
+         checked against the others, so a reading that disagrees with every
+         neighbour stands out.</p>
+      <div class="table-wrap"><table id="ov-gauges">
+        <thead><tr>
+          <th>Station</th><th>Position on river</th><th>Measurements</th>
+          <th class="num">Readings present</th>
+        </tr></thead><tbody></tbody>
+      </table></div>
+    </div>
+
+    <div class="panel">
+      <h2>What is measured</h2>
+      <div class="table-wrap"><table id="ov-vars">
+        <thead><tr>
+          <th>Measurement</th><th class="num">Readings</th>
+          <th class="num">Missing</th><th class="num">Lowest</th><th class="num">Highest</th>
+        </tr></thead><tbody></tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <!-- 2. FIND PROBLEMS --------------------------------------------------- -->
+  <section class="view" id="view-run">
+    <div class="panel">
+      <h2>Check the data for problems</h2>
+      <p class="muted small">
+        Five automated checks run in order. Nothing is changed or deleted yet —
+        readings are only marked for you to look at in step 3.
+      </p>
+      <div class="row" style="margin-top:12px">
+        <button class="action primary" id="btn-run">Run the checks</button>
+        <span class="small muted" id="run-status">Not started.</span>
+      </div>
+      <div id="run-error"></div>
+    </div>
+    <div class="panel" id="stage-panel" style="display:none">
+      <h2>Progress</h2>
+      <div id="stages"></div>
+    </div>
+    <div class="panel" id="findings-panel" style="display:none">
+      <h2>What was found</h2>
+      <div class="tiles" id="find-tiles"></div>
+      <p class="muted small" style="margin-top:12px" id="find-note"></p>
+    </div>
+  </section>
+
+  <!-- 3. REVIEW ---------------------------------------------------------- -->
+  <section class="view" id="view-review">
+    <div class="panel" id="review-intro">
+      <h2>Review the findings</h2>
+      <p class="muted small">
+        You are shown one reading at a time — the ones where your judgement
+        would help most. Each answer teaches the system, so the questions get
+        better as you go. You do not need to review everything.
+      </p>
+      <div class="tiles" id="rev-tiles" style="margin-top:12px"></div>
+    </div>
+    <div id="review-cards"></div>
+  </section>
+
+  <!-- 4. MEMORY ---------------------------------------------------------- -->
+  <section class="view" id="view-memory">
+    <div class="panel">
+      <h2>What the system has learned from your team</h2>
+      <p class="muted small">
+        Every decision is kept, with the name of the person who made it. The
+        system uses them to stop asking settled questions and to adjust how
+        sensitive each check is at each station.
+      </p>
+      <div class="tiles" id="mem-tiles" style="margin-top:12px"></div>
+    </div>
+    <div class="panel">
+      <h2>Adjustments made from past decisions</h2>
+      <p class="muted small">Changes to how sensitive the checks are, and why.</p>
+      <div id="mem-policy"></div>
+    </div>
+    <div class="panel">
+      <h2>Decisions by station and check</h2>
+      <div class="table-wrap"><table id="mem-calib">
+        <thead><tr>
+          <th>Check</th><th>Station</th><th>Measurement</th>
+          <th class="num">Confirmed</th><th class="num">Rejected</th><th class="num">Rejection rate</th>
+        </tr></thead><tbody></tbody>
+      </table></div>
+    </div>
+    <div class="panel">
+      <h2>Written rules</h2>
+      <div id="mem-rules"></div>
+    </div>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

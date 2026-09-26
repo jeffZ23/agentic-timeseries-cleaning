@@ -1,0 +1,374 @@
+/* Gauge data review — client.
+   Plain ES modules-free JS so it runs from file:// or the local server with no
+   build step. Written for clarity over cleverness: an agency IT reviewer
+   should be able to read this file top to bottom. */
+
+const $  = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const api = async (p, opts) => (await fetch(p, opts)).json();
+const post = (p, body) => api(p, {
+  method: 'POST', headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify(body || {})
+});
+const fmt = (n, d = 1) =>
+  n === null || n === undefined ? '—'
+  : Math.abs(n) >= 1000 ? n.toLocaleString(undefined, {maximumFractionDigits: 0})
+  : Number(n).toFixed(d).replace(/\.0+$/, '');
+const pct = n => n === null || n === undefined ? '—' : (n * 100).toFixed(1) + '%';
+
+const UNITS = {
+  discharge: 'ft³/s', gage_height: 'ft', water_temp: '°C', turbidity: 'FNU',
+  dissolved_oxygen: 'mg/L', spec_conductance: 'µS/cm', ph: ''
+};
+const LABEL = {
+  discharge: 'River flow', gage_height: 'Water level', water_temp: 'Water temperature',
+  turbidity: 'Turbidity (cloudiness)', dissolved_oxygen: 'Dissolved oxygen',
+  spec_conductance: 'Conductivity', ph: 'pH'
+};
+// Plain-language names for each check. The interface never shows the internal
+// detector name to an analyst.
+const CHECK = {
+  spike:        'Sudden jump',
+  flatline:     'Sensor stuck on one value',
+  sentinel:     'Error code instead of a reading',
+  impossible:   'Physically impossible value',
+  noise_burst:  'Reading became erratic',
+  inconsistent: 'Disagrees with a related measurement',
+  drift:        'Gauge drifting from its neighbours'
+};
+const niceVar = v => LABEL[v] || v;
+const unit = v => UNITS[v] || '';
+
+/* ---------- navigation ---------- */
+let current = 'overview';
+function show(view) {
+  current = view;
+  $$('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + view));
+  $$('nav.steps button').forEach(b =>
+    b.setAttribute('aria-current', String(b.dataset.view === view)));
+  if (view === 'overview') loadOverview();
+  if (view === 'review')   loadQueue();
+  if (view === 'memory')   loadMemory();
+}
+$$('nav.steps button').forEach(b => b.onclick = () => show(b.dataset.view));
+
+/* ---------- 1. overview ---------- */
+async function loadOverview() {
+  const d = await api('/api/overview');
+  if (!d.loaded) {
+    $('#ov-source').innerHTML =
+      `<span class="notice err">${d.error || 'No dataset found.'}</span>`;
+    return;
+  }
+  $('#dataset-chip').textContent = d.river || 'dataset';
+  $('#ov-source').textContent =
+    `${d.source}${d.river ? ' — ' + d.river : ''}. ` +
+    `${d.period[0]} to ${d.period[1]}.` +
+    (d.ground_truth ? '' : ' These are real observations, so there is no answer key — your judgement is the reference.');
+
+  const totalMissing = d.variables.reduce((a, v) => a + v.missing * v.n, 0) /
+                       Math.max(1, d.variables.reduce((a, v) => a + v.n, 0));
+  $('#ov-tiles').innerHTML = [
+    tile('Readings', d.n_rows.toLocaleString()),
+    tile('Stations', d.gauges.length),
+    tile('Measurements', d.variables.length),
+    tile('Missing readings', pct(totalMissing), 'gaps in the record')
+  ].join('');
+
+  $('#ov-gauges tbody').innerHTML = d.gauges.map(g => `
+    <tr><td><strong>${g.name}</strong><div class="small muted">${g.sensor_id}</div></td>
+    <td>${g.position || '—'}</td>
+    <td class="small">${g.variables.map(niceVar).join(', ')}</td>
+    <td class="num">${pct(g.coverage)}</td></tr>`).join('');
+
+  $('#ov-vars tbody').innerHTML = d.variables.map(v => `
+    <tr><td>${niceVar(v.variable)} <span class="muted small">${unit(v.variable)}</span></td>
+    <td class="num">${v.n.toLocaleString()}</td><td class="num">${pct(v.missing)}</td>
+    <td class="num">${fmt(v.min, 2)}</td><td class="num">${fmt(v.max, 2)}</td></tr>`).join('');
+}
+const tile = (label, value, sub) =>
+  `<div class="tile"><div class="label">${label}</div><div class="value">${value}</div>` +
+  (sub ? `<div class="sub">${sub}</div>` : '') + `</div>`;
+
+/* ---------- 2. run ---------- */
+$('#btn-run').onclick = async () => {
+  $('#btn-run').disabled = true;
+  $('#run-error').innerHTML = '';
+  await post('/api/run', {});
+  poll();
+};
+
+async function poll() {
+  const s = await api('/api/status');
+  $('#run-status').textContent = s.message || s.status;
+  $('#dataset-chip').textContent = s.dataset;
+
+  renderStages(s);
+  if (s.status === 'error') {
+    $('#run-error').innerHTML = `<div class="notice err">${s.error}</div>`;
+    $('#btn-run').disabled = false;
+    return;
+  }
+  if (s.status === 'ready') {
+    $('#btn-run').disabled = false;
+    $('#btn-run').textContent = 'Run the checks again';
+    showFindings(s);
+    markDone();
+    return;
+  }
+  setTimeout(poll, 700);
+}
+
+/* Rendered both while running and on reload, so revisiting the page after a
+   completed run still shows what each check actually did. */
+function renderStages(s) {
+  if (!s.stages?.length) return;
+  $('#stage-panel').style.display = '';
+  $('#stages').innerHTML = s.stages.map(st => `
+    <div class="stage"><div class="mark">\u2713</div>
+    <div><div>${st.label}</div>
+    <div class="detail">${describeStage(st)}</div></div></div>`).join('');
+}
+
+function describeStage(st) {
+  const x = st.summary || {};
+  const bits = [];
+  if (x.timestamps_snapped)        bits.push(`${x.timestamps_snapped.toLocaleString()} timestamps aligned`);
+  if (x.duplicate_keys_collapsed)  bits.push(`${x.duplicate_keys_collapsed.toLocaleString()} duplicates merged`);
+  if (x.sentinels_found)           bits.push(`${x.sentinels_found.toLocaleString()} error codes found`);
+  if (x.out_of_range_found)        bits.push(`${x.out_of_range_found.toLocaleString()} impossible values found`);
+  if (x.flatline_points)           bits.push(`${x.flatline_points.toLocaleString()} stuck readings`);
+  if (x.series_resolution_scaled)  bits.push(`${x.series_resolution_scaled} sensors auto-calibrated for how finely they report`);
+  if (x.spikes_confirmed)          bits.push(`${x.spikes_confirmed.toLocaleString()} sudden jumps`);
+  if (x.episode_points_spared)     bits.push(`${x.episode_points_spared.toLocaleString()} kept as real river events`);
+  if (x.series_corrected)          bits.push(`${x.series_corrected} gauges adjusted for drift`);
+  if (x.series_adjusted_by_memory) bits.push(`${x.series_adjusted_by_memory} using thresholds learned from your team`);
+  return bits.join(' · ') || 'no issues found';
+}
+
+function showFindings(s) {
+  const sum = s.summary || {};
+  const byDet = sum.by_detector || {};
+  $('#findings-panel').style.display = '';
+  $('#find-tiles').innerHTML = [
+    tile('Readings to review', (sum.n_points || 0).toLocaleString()),
+    tile('Gauge-level checks', s.n_adjustments || 0, 'drift, reviewed once each'),
+    tile('Already settled', (sum.n_labeled || 0).toLocaleString(), 'from previous decisions'),
+    ...Object.entries(byDet).map(([k, v]) => tile(CHECK[k] || k, v.toLocaleString()))
+  ].join('');
+  $('#find-note').textContent =
+    `Nothing has been changed. Go to step 3 to review the ${s.n_queue} readings ` +
+    `where your judgement would help most.`;
+}
+function markDone() {
+  $$('nav.steps button').forEach(b => {
+    if (b.dataset.view === 'run') b.classList.add('done');
+  });
+}
+
+/* ---------- 3. review ---------- */
+async function loadQueue() {
+  const d = await api('/api/queue?limit=8');
+  const st = await api('/api/status');
+  const sum = st.summary || {};
+  $('#rev-tiles').innerHTML = [
+    tile('Waiting for you', d.total_open),
+    tile('You have reviewed', sum.n_human_labeled || 0),
+    tile('Settled automatically', (sum.n_labeled || 0) - (sum.n_human_labeled || 0),
+         'from earlier decisions')
+  ].join('');
+
+  if (st.status !== 'ready') {
+    $('#review-cards').innerHTML =
+      `<div class="panel empty">Run the checks in step 2 first.</div>`;
+    return;
+  }
+  if (!d.points.length) {
+    $('#review-cards').innerHTML =
+      `<div class="panel empty"><strong>Nothing left to review.</strong>
+       <div class="small muted" style="margin-top:6px">
+       Every reading the system was unsure about has been decided.</div></div>`;
+    return;
+  }
+  $('#review-cards').innerHTML = d.points.map(card).join('');
+}
+
+function severity(p) {
+  const c = p.confidence ?? 0.5;
+  if (c >= 0.85) return ['critical', 'Almost certainly an error'];
+  if (c >= 0.6)  return ['warning',  'Probably an error'];
+  if (c >= 0.4)  return ['warning',  'Unclear — needs your judgement'];
+  return ['good', 'Probably a real reading'];
+}
+
+/* Evidence in plain language. Every statement names the number behind it, so a
+   reviewer can check the claim rather than trust it. */
+function reasons(p) {
+  const e = p.evidence || {}, out = [];
+  const u = unit(p.variable);
+  if (e.out_of_range)
+    out.push(`This value is outside what is physically possible for ${niceVar(p.variable).toLowerCase()}.`);
+  if (e.robust_z_local !== null && e.robust_z_local !== undefined && e.local_median !== null)
+    out.push(`Normal for this gauge around this time is about <strong>${fmt(e.local_median, 2)} ${u}</strong>; this reading is ${fmt(e.robust_z_local, 1)}× further from that than usual.`);
+  if (e.network_residual_z !== null && e.network_residual_z !== undefined) {
+    out.push(Math.abs(e.network_residual_z) <= 1.5
+      ? `The other gauges on the river moved the same way, which suggests this is a <strong>real river event</strong>, not a fault.`
+      : `The other gauges on the river did <strong>not</strong> move the same way, which points to a problem at this gauge.`);
+  }
+  if (p.detector === 'flatline' && p.run_length > 1)
+    out.push(`The sensor reported the identical value for <strong>${p.run_length} hours</strong> in a row.`);
+  if (p.detector === 'spike' && p.run_length > 1)
+    out.push(`Part of a ${p.run_length}-hour run of unusual readings.`);
+  return out;
+}
+
+function card(p) {
+  const [tone, toneLabel] = severity(p);
+  const u = unit(p.variable);
+  return `
+  <div class="panel" id="card-${p.id}">
+    <div class="review-head">
+      <span class="badge ${tone}">${toneLabel}</span>
+      <span class="reading">${fmt(p.value, 2)} <span class="muted small">${u}</span></span>
+      <span class="muted small">${niceVar(p.variable)} · station ${p.sensor_id} · ${p.timestamp.slice(0, 16)}</span>
+      <div class="spacer"></div>
+      <span class="badge warning">${CHECK[p.detector] || p.detector}</span>
+    </div>
+
+    <div class="why">
+      <strong>Why this was flagged</strong>
+      <ul>${reasons(p).map(r => `<li>${r}</li>`).join('')}</ul>
+    </div>
+
+    <figure>
+      <figcaption>Three days either side of this reading. The marked point is the one in question.</figcaption>
+      ${chart(p)}
+      <div class="legend">
+        <span class="key"><span class="swatch" style="background:var(--series-1)"></span>This station</span>
+        <span class="key"><span class="swatch" style="background:var(--peers);height:0;border-top:2px dashed var(--peers)"></span>Other stations (typical)</span>
+        <span class="key"><span class="dot" style="background:var(--critical)"></span>The reading in question</span>
+      </div>
+    </figure>
+
+    <textarea id="why-${p.id}" placeholder="Why? For example: 'gauge was serviced that week', 'storm on the 12th', 'sensor fouled by algae'. What you write here is kept and reused."></textarea>
+    <div class="decide">
+      <button class="action danger"  onclick="decide('${p.id}','anomaly')">Confirm — this is an error</button>
+      <button class="action primary" onclick="decide('${p.id}','normal')">Reject — this reading is fine</button>
+      <span class="hint">Confirming marks it for repair. Rejecting keeps the original reading.</span>
+    </div>
+  </div>`;
+}
+
+/* One series plus a peer reference. Robust y-scale: a single extreme value must
+   not flatten the shape the analyst is being asked to judge. */
+function chart(p) {
+  const s = p.series;
+  if (!s || !s.t || !s.t.length) return '<div class="muted small">No surrounding data available.</div>';
+  const W = 900, H = 210, P = 34;
+  const all = [...s.v, ...s.peers].filter(x => x !== null);
+  if (!all.length) return '<div class="muted small">No values in this window.</div>';
+  const sorted = [...all].sort((a, b) => a - b);
+  const q = f => sorted[Math.max(0, Math.min(sorted.length - 1, Math.floor(f * (sorted.length - 1))))];
+  let lo = q(0.02), hi = q(0.98);
+  if (hi - lo < 1e-9) { lo = Math.min(...all); hi = Math.max(...all); }
+  if (hi - lo < 1e-9) hi = lo + 1;
+  const pad = (hi - lo) * 0.15; lo -= pad; hi += pad;
+  const n = s.t.length;
+  const X = i => P + (i / (n - 1 || 1)) * (W - P - 12);
+  const Y = v => H - P - ((Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo)) * (H - P - 16);
+  const line = arr => { let d = '', pen = false;
+    arr.forEach((v, i) => { if (v === null) { pen = false; return; }
+      d += (pen ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(v).toFixed(1) + ' '; pen = true; });
+    return d; };
+  const fi = s.t.indexOf(s.focus);
+  const focus = fi >= 0 && s.v[fi] !== null
+    ? `<line x1="${X(fi).toFixed(1)}" y1="${P - 12}" x2="${X(fi).toFixed(1)}" y2="${H - P}"
+         stroke="var(--critical)" stroke-width="1.5" stroke-dasharray="3 3" opacity="0.75"/>
+       <circle cx="${X(fi).toFixed(1)}" cy="${Y(s.v[fi]).toFixed(1)}" r="5.5"
+         fill="var(--critical)" stroke="var(--surface)" stroke-width="2"/>` : '';
+  const others = s.flagged.map((f, i) =>
+    f && i !== fi && s.v[i] !== null
+      ? `<circle cx="${X(i).toFixed(1)}" cy="${Y(s.v[i]).toFixed(1)}" r="2.6" fill="var(--serious)" opacity="0.8"/>` : ''
+  ).join('');
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img"
+      aria-label="Readings around the flagged point, with other stations for comparison">
+    <line x1="${P}" y1="${H - P}" x2="${W - 12}" y2="${H - P}" stroke="var(--line-strong)"/>
+    <path d="${line(s.peers)}" fill="none" stroke="var(--peers)" stroke-width="2" stroke-dasharray="5 4"/>
+    <path d="${line(s.v)}"     fill="none" stroke="var(--series-1)" stroke-width="2"/>
+    ${others}${focus}
+    <text x="${P}" y="18" font-size="11" fill="var(--text-secondary)">${fmt(hi, 1)}</text>
+    <text x="${P}" y="${H - P - 4}" font-size="11" fill="var(--text-secondary)">${fmt(lo, 1)}</text>
+    <text x="${P}" y="${H - 8}" font-size="11" fill="var(--text-secondary)">${s.t[0]}</text>
+    <text x="${W - 12}" y="${H - 8}" font-size="11" fill="var(--text-secondary)" text-anchor="end">${s.t[n - 1]}</text>
+  </svg>`;
+}
+
+window.decide = async (id, label) => {
+  const reason = ($('#why-' + id)?.value || '').trim();
+  const card = $('#card-' + id);
+  if (card) { card.style.opacity = '.45'; card.style.pointerEvents = 'none'; }
+  const r = await post('/api/label', {id, label, reason});
+  if (r.propagated)
+    flash(`Saved. ${r.propagated.toLocaleString()} similar readings were re-scored from this answer.`);
+  else flash('Saved.');
+  loadQueue();
+};
+
+function flash(msg) {
+  let el = $('#flash');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'flash';
+    el.style.cssText =
+      'position:fixed;bottom:20px;left:50%;transform:translateX(-50%);' +
+      'background:var(--panel);border:1px solid var(--line-strong);border-radius:8px;' +
+      'padding:10px 16px;font-size:14px;box-shadow:0 2px 12px rgba(0,0,0,.12);z-index:50';
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.style.display = '';
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.style.display = 'none', 3200);
+}
+
+/* ---------- 4. memory ---------- */
+async function loadMemory() {
+  const m = await api('/api/memory');
+  const st = m.stats || {};
+  $('#mem-tiles').innerHTML = [
+    tile('Decisions recorded', (st.n_decisions || 0).toLocaleString()),
+    tile('People contributing', st.n_reviewers || 0),
+    tile('Review sessions', st.n_sessions || 0),
+    tile('Written rules', (m.rules || []).length)
+  ].join('');
+
+  $('#mem-policy').innerHTML = (m.policy_notes || []).length
+    ? '<ul class="small">' + m.policy_notes.map(n => `<li>${n}</li>`).join('') + '</ul>'
+    : '<p class="muted small">No adjustments yet. After a few decisions on the same station, the system tunes how sensitive that check is there.</p>';
+
+  $('#mem-calib tbody').innerHTML = (m.calibration || []).length
+    ? m.calibration.map(c => `<tr>
+        <td>${CHECK[c.detector] || c.detector}</td><td>${c.sensor_id}</td>
+        <td>${niceVar(c.variable)}</td>
+        <td class="num">${c.confirmed}</td><td class="num">${c.rejected}</td>
+        <td class="num">${pct(c.reject_rate)}</td></tr>`).join('')
+    : '<tr><td colspan="6" class="muted small">No decisions recorded yet.</td></tr>';
+
+  $('#mem-rules').innerHTML = (m.rules || []).length
+    ? m.rules.map(r => `<div style="padding:10px 0;border-bottom:1px solid var(--line)">
+        <div><strong>${r.statement}</strong></div>
+        <div class="small muted">${r.action} · ${r.confidence} confidence ·
+        upheld ${r.n_supporting}× · ${r.author || 'unknown'} · ${r.created || ''}</div></div>`).join('')
+    : '<p class="muted small">No rules yet. Rules are written from the reasons you give when reviewing.</p>';
+}
+
+/* ---------- boot ---------- */
+loadOverview();
+api('/api/status').then(s => {
+  if (s.status === 'ready') {
+    renderStages(s); showFindings(s); markDone();
+    $('#btn-run').textContent = 'Run the checks again';
+    $('#run-status').textContent = 'Completed. ' + (s.message || '');
+  }
+  if (s.status === 'running') poll();
+});

@@ -1,0 +1,327 @@
+"""Local web application for reviewing and cleaning gauge data.
+
+Runs on the analyst's own machine with no external services and no web
+framework -- the Python standard library only. That is deliberate: this is
+built for staff at an agency where installing packages may require approval,
+and where data must not leave the workstation.
+
+    python src/app.py --data data_hydro
+
+Then open http://127.0.0.1:8000 . Nothing is sent anywhere; the browser talks
+only to this process.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import threading
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import numpy as np
+import pandas as pd
+
+from tools.session import ORIGINAL_VALUE
+from webapp.state import STAGES, STATE
+
+STATIC = Path(__file__).parent / "static"
+
+# Readings drawn either side of a flagged point, so the analyst sees what this
+# gauge normally does rather than judging a number in isolation.
+CONTEXT_HOURS = 72
+
+
+def _jsonable(x):
+    """NumPy and pandas types are not JSON-serialisable; normalise them."""
+    if isinstance(x, (np.integer,)):
+        return int(x)
+    if isinstance(x, (np.floating,)):
+        return None if not np.isfinite(x) else round(float(x), 6)
+    if isinstance(x, (np.bool_,)):
+        return bool(x)
+    if isinstance(x, (pd.Timestamp,)):
+        return str(x)
+    if isinstance(x, dict):
+        return {k: _jsonable(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_jsonable(v) for v in x]
+    if isinstance(x, float) and not np.isfinite(x):
+        return None
+    return x
+
+
+def context_series(point) -> dict:
+    """Readings around one point, plus the neighbouring gauges for comparison.
+
+    The peer trace is the evidence that decides most calls: a reading that
+    departs from its own history *and* from every other gauge on the river is a
+    fault; one that moves with the network is a real event.
+    """
+    s = STATE.session
+    if s is None:
+        return {}
+    df = s.frame
+    col = ORIGINAL_VALUE if ORIGINAL_VALUE in df.columns else "value"
+    ts = pd.Timestamp(point.timestamp)
+    lo, hi = ts - pd.Timedelta(hours=CONTEXT_HOURS), ts + pd.Timedelta(hours=CONTEXT_HOURS)
+
+    same_var = df[(df["variable"] == point.variable)
+                  & (df["timestamp"] >= lo) & (df["timestamp"] <= hi)]
+    subject = (same_var[same_var["sensor_id"] == point.sensor_id]
+               .sort_values("timestamp"))
+    if subject.empty:
+        return {}
+
+    peers = (same_var[same_var["sensor_id"] != point.sensor_id]
+             .pivot_table(index="timestamp", columns="sensor_id", values=col)
+             .median(axis=1)
+             .reindex(subject["timestamp"]))
+
+    flag_cols = [c for c in df.columns if c.startswith("flag_")]
+    flagged = subject[flag_cols].any(axis=1).to_numpy() if flag_cols else np.zeros(len(subject), bool)
+
+    def clean(a):
+        return [None if v is None or not np.isfinite(v) else round(float(v), 4) for v in a]
+
+    return {
+        "t": [str(x)[:16] for x in subject["timestamp"]],
+        "v": clean(subject[col].to_numpy()),
+        "peers": clean(peers.to_numpy()),
+        "flagged": [bool(x) for x in flagged],
+        "focus": str(ts)[:16],
+        "unit": point.evidence.get("unit", ""),
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "GaugeReview/0.1"
+
+    def log_message(self, fmt, *args):  # quieter console
+        pass
+
+    # -- plumbing ------------------------------------------------------------
+
+    def _send(self, payload, code=200):
+        body = json.dumps(_jsonable(payload)).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _static(self, rel: str):
+        path = (STATIC / rel).resolve()
+        if not str(path).startswith(str(STATIC.resolve())) or not path.is_file():
+            self.send_error(404)
+            return
+        data = path.read_bytes()
+        ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode())
+        except json.JSONDecodeError:
+            return {}
+
+    # -- routes --------------------------------------------------------------
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        try:
+            if u.path in ("/", "/index.html"):
+                return self._static("index.html")
+            if not u.path.startswith("/api/"):
+                return self._static(u.path.lstrip("/"))
+
+            if u.path == "/api/status":
+                return self._send({
+                    "status": STATE.status,
+                    "message": STATE.message,
+                    "error": STATE.error,
+                    "stages": STATE.stage_log,
+                    "n_stages": len(STAGES),
+                    "summary": STATE.summary(),
+                    "n_queue": len(STATE.queue),
+                    "n_adjustments": len(STATE.adjustments),
+                    "reviewer": STATE.reviewer,
+                    "dataset": str(STATE.data_dir),
+                })
+
+            if u.path == "/api/overview":
+                return self._send(overview())
+
+            if u.path == "/api/queue":
+                limit = int(q.get("limit", ["12"])[0])
+                out = []
+                for p in STATE.queue[:limit]:
+                    d = p.to_dict()
+                    d["series"] = context_series(p)
+                    out.append(d)
+                return self._send({"points": out, "total_open": len(STATE.queue)})
+
+            if u.path == "/api/adjustments":
+                return self._send({"adjustments": [a.to_dict() for a in STATE.adjustments]})
+
+            if u.path == "/api/memory":
+                return self._send(memory_view())
+
+            if u.path == "/api/results":
+                return self._send(results_view())
+
+            return self._send({"error": "unknown endpoint"}, 404)
+        except Exception:
+            return self._send({"error": traceback.format_exc(limit=3)}, 500)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        body = self._body()
+        try:
+            if u.path == "/api/run":
+                if STATE.status == "running":
+                    return self._send({"ok": False, "error": "already running"})
+                if body.get("dataset"):
+                    STATE.data_dir = Path(body["dataset"])
+                if body.get("reviewer"):
+                    STATE.reviewer = body["reviewer"]
+                threading.Thread(target=STATE.run_pipeline, daemon=True).start()
+                return self._send({"ok": True})
+
+            if u.path == "/api/label":
+                with STATE.lock:
+                    return self._send(STATE.label_point(
+                        body.get("id", ""), body.get("label", ""), body.get("reason", "")))
+
+            if u.path == "/api/label_adjustment":
+                with STATE.lock:
+                    return self._send(STATE.label_adjustment(
+                        body.get("id", ""), body.get("label", ""), body.get("reason", "")))
+
+            return self._send({"error": "unknown endpoint"}, 404)
+        except Exception:
+            return self._send({"error": traceback.format_exc(limit=3)}, 500)
+
+
+def overview() -> dict:
+    """What dataset is loaded, and is it fit to work with."""
+    path = STATE.data_dir / "dirty.csv"
+    if not path.exists():
+        return {"loaded": False, "error": f"no dataset at {path}"}
+    df = pd.read_csv(path, parse_dates=["timestamp"], dtype={"sensor_id": str})
+    meta = {}
+    mp = STATE.data_dir / "metadata.json"
+    if mp.exists():
+        meta = json.loads(mp.read_text())
+
+    gauges = []
+    site_info = {s["site_no"]: s for s in meta.get("sites", [])}
+    for sensor, block in df.groupby("sensor_id"):
+        info = site_info.get(sensor, {})
+        gauges.append({
+            "sensor_id": sensor,
+            "name": info.get("name", sensor),
+            "position": info.get("site_type", block["site_type"].iloc[0] if "site_type" in block else ""),
+            "river_km": info.get("river_km"),
+            "variables": sorted(block["variable"].unique()),
+            "coverage": round(float(1 - block["value"].isna().mean()), 4),
+            "n_rows": int(len(block)),
+        })
+    gauges.sort(key=lambda g: (g["river_km"] if g["river_km"] is not None else 0))
+
+    per_var = []
+    for v, b in df.groupby("variable"):
+        per_var.append({
+            "variable": v,
+            "n": int(len(b)),
+            "missing": round(float(b["value"].isna().mean()), 4),
+            "min": _jsonable(b["value"].min()),
+            "max": _jsonable(b["value"].max()),
+        })
+
+    return {
+        "loaded": True,
+        "source": meta.get("source", "local dataset"),
+        "river": meta.get("river", ""),
+        "period": meta.get("period", [str(df["timestamp"].min())[:10], str(df["timestamp"].max())[:10]]),
+        "ground_truth": bool(meta.get("ground_truth", False)),
+        "n_rows": int(len(df)),
+        "gauges": gauges,
+        "variables": sorted(per_var, key=lambda x: x["variable"]),
+    }
+
+
+def memory_view() -> dict:
+    """What the system has learned, and from whom."""
+    STATE.open_memory()
+    mem, kb = STATE.memory, STATE.knowledge
+    rules = [{
+        "id": i.id, "kind": i.kind, "statement": i.statement,
+        "action": i.action, "confidence": i.confidence, "scope": i.scope,
+        "author": i.author, "created": i.created, "n_supporting": i.n_supporting,
+    } for i in (kb.items if kb else [])]
+
+    calib = []
+    for (det, sensor, variable), c in (mem.calibration() if mem else {}).items():
+        n = c["confirmed"] + c["rejected"]
+        calib.append({
+            "detector": det, "sensor_id": sensor, "variable": variable,
+            "confirmed": c["confirmed"], "rejected": c["rejected"],
+            "n": n, "reject_rate": round(c["rejected"] / n, 3) if n else 0,
+        })
+    calib.sort(key=lambda r: -r["n"])
+
+    policy_notes = []
+    if STATE.session is not None and getattr(STATE.session, "policy", None) is not None:
+        policy_notes = STATE.session.policy.summary().get("notes", [])
+
+    return {
+        "stats": mem.stats() if mem else {},
+        "rules": rules,
+        "calibration": calib[:40],
+        "policy_notes": policy_notes,
+        "labels_this_session": sum(1 for p in STATE.points if p.label_source == "human"),
+    }
+
+
+def results_view() -> dict:
+    """What the run changed, and what is still open."""
+    if STATE.session is None:
+        return {"ready": False}
+    df = STATE.session.frame
+    flag_cols = [c for c in df.columns if c.startswith("flag_")]
+    by_flag = {c.replace("flag_", ""): int(df[c].sum()) for c in flag_cols}
+
+    labeled = [p for p in STATE.points if p.is_human_labeled]
+    confirmed = sum(1 for p in labeled if p.label == "anomaly")
+    return {
+        "ready": True,
+        "n_rows": int(len(df)),
+        "flags": by_flag,
+        "n_points": len(STATE.points),
+        "n_adjustments": len(STATE.adjustments),
+        "n_labeled": len(labeled),
+        "n_confirmed": confirmed,
+        "n_rejected": len(labeled) - confirmed,
+        "stages": STATE.stage_log,
+    }
+
+
+def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    print(f"\n  Gauge data review  ->  http://{host}:{port}\n")
+    print("  Nothing leaves this machine. Press Ctrl-C to stop.\n")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n  stopped")
