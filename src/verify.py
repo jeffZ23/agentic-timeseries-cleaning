@@ -27,9 +27,9 @@ def _set_paths(data_dir: str, fig_dir: str) -> None:
 
 
 def load() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    clean = pd.read_csv(DATA / "clean.csv", parse_dates=["timestamp"])
-    dirty = pd.read_csv(DATA / "dirty.csv", parse_dates=["timestamp"])
-    log = pd.read_csv(DATA / "defect_log.csv", parse_dates=["timestamp"])
+    clean = pd.read_csv(DATA / "clean.csv", parse_dates=["timestamp"], dtype={"sensor_id": str})
+    dirty = pd.read_csv(DATA / "dirty.csv", parse_dates=["timestamp"], dtype={"sensor_id": str})
+    log = pd.read_csv(DATA / "defect_log.csv", parse_dates=["timestamp"], dtype={"sensor_id": str})
     return clean, dirty, log
 
 

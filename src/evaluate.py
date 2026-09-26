@@ -128,8 +128,8 @@ def main() -> None:
     args = parser.parse_args()
     data = Path(args.data)
 
-    truth = pd.read_csv(data / "clean.csv", parse_dates=["timestamp"])
-    dirty = pd.read_csv(data / "dirty.csv", parse_dates=["timestamp"])
+    truth = pd.read_csv(data / "clean.csv", parse_dates=["timestamp"], dtype={"sensor_id": str})
+    dirty = pd.read_csv(data / "dirty.csv", parse_dates=["timestamp"], dtype={"sensor_id": str})
 
     methods: dict[str, pd.DataFrame] = {
         "dirty (no cleaning)": snap_to_grid(dirty),
@@ -148,7 +148,7 @@ def main() -> None:
     for path in sorted(data.glob("cleaned_agent*.csv")):
         tag = path.stem.replace("cleaned_agent", "").lstrip("_")
         label = f"LLM agent ({tag})" if tag else "LLM agent"
-        methods[label] = pd.read_csv(path, parse_dates=["timestamp"])
+        methods[label] = pd.read_csv(path, parse_dates=["timestamp"], dtype={"sensor_id": str})
 
     # Human-in-the-loop runs, one row per reviewer type.
     for path in sorted(data.glob("cleaned_hitl*.csv")):

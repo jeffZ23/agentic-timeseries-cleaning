@@ -143,6 +143,38 @@ def _network_elevation(df: pd.DataFrame) -> dict[str, pd.Series]:
     return out
 
 
+def _chance_run_length(values: np.ndarray, tolerate: float = 1.0) -> int | None:
+    """Longest flat run this instrument produces by chance, at its own tie rate.
+
+    Coarse quantisation makes consecutive readings repeat: on real Illinois
+    River data 32-44% of successive dissolved-oxygen and water-temperature
+    readings are exactly equal, because the instrument reports to 0.1 mg/L and
+    the river changes more slowly than that. Runs of six identical values are
+    then completely unremarkable -- judging every channel by one fixed run
+    length produced 8,748 false flatline candidates, more than every other
+    detector combined.
+
+    Treating consecutive ties as roughly independent with probability p, a run
+    of length L occurs about n * p**(L-1) times in n samples. Solving for the L
+    at which fewer than `tolerate` runs are expected by chance gives a
+    threshold matched to this instrument's actual behaviour. A genuinely stuck
+    sensor sits far above it.
+    """
+    finite = values[np.isfinite(values)]
+    if finite.size < 200:
+        return None
+    ties = np.isclose(finite[1:], finite[:-1], rtol=0.0, atol=1e-9)
+    p = float(ties.mean())
+    if p <= 0.01:
+        return None          # essentially never repeats; the default is fine
+    if p >= 0.98:
+        return None          # constant series; a threshold cannot help here
+    n = float(finite.size)
+    import math
+    length = math.log(max(tolerate, 1e-6) / n) / math.log(p) + 1.0
+    return int(math.ceil(length))
+
+
 def _runs(mask: np.ndarray):
     """Yield (start, end) half-open index ranges of consecutive True values."""
     idx = np.flatnonzero(mask)
@@ -182,12 +214,26 @@ def detect_flatlines(
 
     n_flat = 0
     n_series_adjusted = 0
+    n_resolution_scaled = 0
     values = df["value"].to_numpy(dtype=float)
     for (sensor, variable), pos in session.groups():
         p = session.detector_params("flatline", sensor, variable, min_run=min_run)
         if p["min_run"] != min_run:
             n_series_adjusted += 1
         block = values[pos]
+
+        # Scale the run threshold by the instrument's reporting resolution.
+        # A coarsely quantised channel repeats values as a matter of course:
+        # dissolved oxygen reported to 0.1 mg/L sits on the same number for
+        # hours on a calm night, and that is the instrument working correctly.
+        # Judging it by the same run length as a finely resolved channel
+        # produced 8,748 false flatline candidates on real Illinois River data
+        # -- more than every other detector combined.
+        effective_min_run = int(p["min_run"])
+        chance = _chance_run_length(block)
+        if chance is not None and chance > effective_min_run:
+            effective_min_run = chance
+            n_resolution_scaled += 1
         # Consecutive equal within a tight absolute tolerance (NaNs break runs).
         equal = np.isclose(
             block[1:], block[:-1], rtol=0.0, atol=atol, equal_nan=False
@@ -195,7 +241,7 @@ def detect_flatlines(
         equal = np.r_[False, equal]
         for start, end in _runs(equal):
             run_len = end - start + 1  # equal[i] compares i to i-1
-            if run_len >= int(p["min_run"]):
+            if run_len >= effective_min_run:
                 abs_idx = pos[start - 1 : end]
                 df.loc[df.index[abs_idx], flag] = True
                 if drop_to_nan:
@@ -209,5 +255,6 @@ def detect_flatlines(
         "min_run": min_run,
         "flatline_points": n_flat,
         "series_adjusted_by_memory": n_series_adjusted,
+        "series_resolution_scaled": n_resolution_scaled,
         "converted_to_nan": bool(drop_to_nan),
     }

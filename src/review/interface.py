@@ -142,7 +142,7 @@ class OracleReviewer(Reviewer):
         self.overlap_threshold = overlap_threshold
         self._rng = np.random.default_rng(seed)
 
-        log = pd.read_csv(defect_log_path, parse_dates=["timestamp"])
+        log = pd.read_csv(defect_log_path, parse_dates=["timestamp"], dtype={"sensor_id": str})
         log["timestamp"] = log["timestamp"].dt.round("h")
         # (sensor, variable) -> {defect_type -> set of hourly timestamps}
         self._truth: dict[tuple[str, str], dict[str, set]] = {}

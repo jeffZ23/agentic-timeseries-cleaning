@@ -61,7 +61,7 @@ def score_against_truth(cleaned: pd.DataFrame, clean_path: str) -> dict:
     cleaned value exist are scored; we also report coverage so a low error from
     simply dropping hard cells cannot masquerade as success.
     """
-    truth = pd.read_csv(clean_path, parse_dates=["timestamp"])
+    truth = pd.read_csv(clean_path, parse_dates=["timestamp"], dtype={"sensor_id": str})
     key = ["timestamp", "sensor_id", "variable"]
 
     merged = truth.merge(
@@ -90,7 +90,7 @@ def score_against_truth(cleaned: pd.DataFrame, clean_path: str) -> dict:
 
 def baseline_dirty_score(dirty_path: str, clean_path: str) -> dict:
     """Quality of the raw dirty panel, snapped to grid, with no cleaning."""
-    dirty = pd.read_csv(dirty_path, parse_dates=["timestamp"])
+    dirty = pd.read_csv(dirty_path, parse_dates=["timestamp"], dtype={"sensor_id": str})
     dirty["timestamp"] = dirty["timestamp"].dt.round("h")
     key = ["timestamp", "sensor_id", "variable"]
     dirty = dirty.groupby(key, as_index=False)["value"].median()

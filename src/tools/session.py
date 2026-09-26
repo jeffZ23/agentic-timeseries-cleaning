@@ -58,7 +58,7 @@ class CleaningSession:
 
     @classmethod
     def from_csv(cls, path: str) -> "CleaningSession":
-        frame = pd.read_csv(path, parse_dates=["timestamp"])
+        frame = pd.read_csv(path, parse_dates=["timestamp"], dtype={"sensor_id": str})
         return cls(frame=frame)
 
     # -- flag management -----------------------------------------------------
