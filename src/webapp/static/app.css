@@ -174,3 +174,18 @@ textarea {
 .stretch p { margin: 0 0 8px; }
 label.check { display: flex; gap: 8px; align-items: center; font-weight: 500; cursor: pointer; }
 label.check input { width: 16px; height: 16px; }
+
+/* crosshair readout */
+.chartwrap { position: relative; }
+svg.chart { cursor: crosshair; touch-action: pan-y; }
+svg.chart:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; }
+.tip {
+  display: none; position: absolute; top: 8px; pointer-events: none; z-index: 5;
+  background: var(--panel); border: 1px solid var(--line-strong); border-radius: 8px;
+  padding: 8px 10px; font-size: 12px; line-height: 1.6; white-space: nowrap;
+  box-shadow: 0 2px 10px rgba(0,0,0,.18); font-variant-numeric: tabular-nums;
+}
+.tip .swatch { margin-right: 6px; vertical-align: middle; }
+.tip-time { font-weight: 600; margin-bottom: 2px; }
+.tip-muted { color: var(--text-secondary); }
+.tip-flag { color: var(--critical); font-weight: 600; }

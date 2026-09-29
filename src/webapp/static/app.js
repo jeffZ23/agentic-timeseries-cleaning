@@ -192,6 +192,7 @@ async function loadQueue() {
     return;
   }
   $('#review-cards').innerHTML = d.points.map(card).join('');
+  $$('svg.chart[data-chart]').forEach(attachCrosshair);
 }
 
 function severity(p) {
@@ -280,8 +281,8 @@ function card(p) {
     </div>
 
     <figure>
-      <figcaption>Three days either side of the reading you are deciding on.</figcaption>
-      ${chart(p)}
+      <figcaption>Three days either side of the reading you are deciding on. Move your pointer over the chart (or click it and use ← →) to read exact values.</figcaption>
+      <div class="chartwrap">${chart(p)}<div class="tip" role="status" aria-live="polite"></div></div>
       ${legend(p)}
     </figure>
 
@@ -412,8 +413,12 @@ function chart(p) {
        <text x="${X(fi).toFixed(1)}" y="${TOP - 10}" font-size="11" font-weight="600"
          text-anchor="middle" fill="var(--critical)">this reading · ${s.focus.slice(11)}</text>` : '';
 
-  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img"
-      aria-label="Readings around the reading being decided, with other stations for comparison">
+  // Remember this chart's geometry so the crosshair can map a pointer
+  // position back to an hour and read the exact values there.
+  CHARTS[p.id] = {p, s, W, P, n, TOP, AXIS, X, Y, fi};
+
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" tabindex="0" data-chart="${p.id}"
+      aria-label="Readings around the reading being decided, with other stations for comparison. Move the pointer, or use the left and right arrow keys, to read exact values.">
     ${bands}
     <line x1="${P}" y1="${AXIS}" x2="${W - 12}" y2="${AXIS}" stroke="var(--line-strong)"/>
     <path d="${line(s.peers)}" fill="none" stroke="var(--peers)" stroke-width="${s.peers_informative ? 2 : 1.25}" stroke-dasharray="5 4" opacity="${s.peers_informative ? 1 : .55}"/>
@@ -423,7 +428,71 @@ function chart(p) {
     <text x="${P - 6}" y="${AXIS}" font-size="11" text-anchor="end" fill="var(--text-secondary)">${fmt(lo, 1)}</text>
     <text x="${P}" y="${H - 4}" font-size="11" fill="var(--text-secondary)">${s.t[0]}</text>
     <text x="${W - 12}" y="${H - 4}" font-size="11" fill="var(--text-secondary)" text-anchor="end">${s.t[n - 1]}</text>
+    <g class="xhair" style="display:none" pointer-events="none">
+      <line x1="0" y1="${TOP}" x2="0" y2="${AXIS}" stroke="var(--text-primary)" stroke-width="1" opacity=".6"/>
+      <circle class="xh-v" r="4.5" fill="var(--series-1)" stroke="var(--surface)" stroke-width="2"/>
+      <circle class="xh-p" r="3.5" fill="var(--peers)" stroke="var(--surface)" stroke-width="1.5"/>
+    </g>
+    <rect class="hit" x="${P}" y="0" width="${W - P - 12}" height="${AXIS + 12}" fill="transparent"/>
   </svg>`;
+}
+
+/* ---------- crosshair: move a stick along the chart and read exact values ---------- */
+const CHARTS = {};
+
+function attachCrosshair(svg) {
+  const g = CHARTS[svg.dataset.chart];
+  if (!g) return;
+  const wrap = svg.parentElement, tip = wrap.querySelector('.tip');
+  const xh = svg.querySelector('.xhair'), line = xh.querySelector('line');
+  const dotV = xh.querySelector('.xh-v'), dotP = xh.querySelector('.xh-p');
+  const u = unit(g.p.variable);
+  let idx = g.fi >= 0 ? g.fi : Math.floor(g.n / 2);
+
+  const show = i => {
+    idx = Math.max(0, Math.min(g.n - 1, i));
+    const s = g.s, x = g.X(idx), v = s.v[idx], pv = s.peers[idx];
+    xh.style.display = '';
+    line.setAttribute('x1', x); line.setAttribute('x2', x);
+    dotV.style.display = v === null ? 'none' : ''; if (v !== null) { dotV.setAttribute('cx', x); dotV.setAttribute('cy', g.Y(v)); }
+    dotP.style.display = pv === null ? 'none' : ''; if (pv !== null) { dotP.setAttribute('cx', x); dotP.setAttribute('cy', g.Y(pv)); }
+
+    const rows = [
+      `<div class="tip-time">${s.t[idx]}</div>`,
+      `<div><span class="swatch" style="background:var(--series-1)"></span>This station: <strong>${v === null ? 'no reading' : fmt(v, 2) + ' ' + u}</strong></div>`,
+      pv === null ? '' : `<div><span class="swatch" style="border-top:2px dashed var(--peers);height:0"></span>Other stations (median): ${fmt(pv, 2)} ${u}</div>`,
+      v !== null && pv !== null ? `<div class="tip-muted">Difference: ${v >= pv ? '+' : ''}${fmt(v - pv, 2)} ${u}</div>` : '',
+      idx === g.fi ? `<div class="tip-flag">The reading you are deciding on</div>`
+        : s.flagged[idx] ? `<div class="tip-flag">Also flagged by the checks</div>` : '',
+      s.in_segment?.[idx] ? `<div class="tip-muted">Inside a period checked for gauge drift</div>` : ''
+    ];
+    tip.innerHTML = rows.join('');
+    tip.style.display = 'block';
+    // position in CSS pixels; flip to the left of the stick near the right edge
+    const r = svg.getBoundingClientRect(), px = x / g.W * r.width;
+    const left = px + 14 + tip.offsetWidth > r.width ? px - 14 - tip.offsetWidth : px + 14;
+    tip.style.left = Math.max(0, left) + 'px';
+  };
+  const hide = () => { xh.style.display = 'none'; tip.style.display = 'none'; };
+  const toIndex = clientX => {
+    const r = svg.getBoundingClientRect();
+    const x = (clientX - r.left) / r.width * g.W;
+    return Math.round((x - g.P) / (g.W - g.P - 12) * (g.n - 1));
+  };
+
+  svg.addEventListener('pointermove', e => show(toIndex(e.clientX)));
+  svg.addEventListener('pointerdown', e => show(toIndex(e.clientX)));   // touch: tap to place
+  svg.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') hide(); });
+  svg.addEventListener('focus', () => show(idx));
+  svg.addEventListener('blur', hide);
+  svg.addEventListener('keydown', e => {
+    const step = e.shiftKey ? 6 : 1;                       // Shift = 6 hours
+    if (e.key === 'ArrowRight') { show(idx + step); e.preventDefault(); }
+    else if (e.key === 'ArrowLeft') { show(idx - step); e.preventDefault(); }
+    else if (e.key === 'Home') { show(0); e.preventDefault(); }
+    else if (e.key === 'End') { show(g.n - 1); e.preventDefault(); }
+    else if (e.key === 'Escape') { hide(); }
+  });
 }
 
 window.decide = async (id, label) => {
