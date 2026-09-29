@@ -4,12 +4,15 @@ What a hydrologist knows before seeing any data. Mirrors the structure of the
 air-quality domain so the cleaning tools are unchanged, but the physics is
 different in ways that matter for anomaly detection:
 
-  * A river network is *longitudinal*, not spatial-diffuse. Gauges sit in
-    upstream-to-downstream order on one channel, so the peer relationship is
-    directional: a flood wave arrives upstream first and reaches the next gauge
-    hours later. Cross-sensor comparison must allow for that travel time, which
-    has no analogue in an air-quality network where all sensors see the same
-    airshed at once.
+  * A river network is *longitudinal*, not spatial-diffuse, and gauges far
+    apart on a river with tributaries between them often share little signal.
+    Measured on the 2024 Illinois River record, day-scale changes at each gauge
+    track the peer median closely only for water temperature (r 0.65-0.77);
+    for stage, turbidity, conductance and dissolved oxygen agreement is
+    0.03-0.37, because local tributary inflow dominates. Cross-station evidence
+    is therefore gated on measured agreement (review/peers.py) rather than
+    assumed, as it safely can be in an air-quality network where every sensor
+    sees the same airshed.
   * Storm events are the hydrological equivalent of pollution episodes: a real
     discharge peak looks exactly like a spike and must be preserved. Turbidity
     rises with discharge during storms, which is corroborating evidence that an
@@ -96,9 +99,10 @@ ILLINOIS_RIVER_NETWORK = (
     {"site_no": "05586300", "name": "Illinois R at Florence",    "river_km": 320.0, "lat": 39.6328, "lon": -90.6032},
 )
 
-# Typical flood-wave celerity on a large regulated river, km/h. Used to align
-# peers before comparing them: without this shift, a storm peak looks like it
-# disagrees with the downstream gauge when in fact it simply has not arrived.
+# Nominal flood-wave celerity, km/h. NOT used to align peers: tested against the
+# 2024 record it predicted 27 h Seneca->Henry (observed stage lag ~24 h) but the
+# longer reaches show no reliable lagged signal at all, so shifting by it would
+# replace one misalignment with another. Kept for reference only.
 WAVE_CELERITY_KMH = 3.5
 
 

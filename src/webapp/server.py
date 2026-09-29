@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlparse
 import numpy as np
 import pandas as pd
 
+from review.points import REVIEWABLE_FLAGS, SEGMENT_FLAGS
 from tools.session import ORIGINAL_VALUE
 from webapp.state import STAGES, STATE
 
@@ -80,20 +81,46 @@ def context_series(point) -> dict:
              .median(axis=1)
              .reindex(subject["timestamp"]))
 
-    flag_cols = [c for c in df.columns if c.startswith("flag_")]
-    flagged = subject[flag_cols].any(axis=1).to_numpy() if flag_cols else np.zeros(len(subject), bool)
+    # Rings mark other *point* findings only. Segment-level findings (gauge
+    # drift) cover every reading in a period, so drawing them as dots buried
+    # the line under 144 rings and mislabelled a drift period as "other flagged
+    # readings". They are returned separately and drawn as a shaded band.
+    point_cols = [c for c in REVIEWABLE_FLAGS if c in df.columns]
+    seg_cols = [c for c in SEGMENT_FLAGS if c in df.columns]
+    flagged = (subject[point_cols].any(axis=1).to_numpy()
+               if point_cols else np.zeros(len(subject), bool))
+    in_segment = (subject[seg_cols].any(axis=1).to_numpy()
+                  if seg_cols else np.zeros(len(subject), bool))
 
     def clean(a):
         return [None if v is None or not np.isfinite(v) else round(float(v), 4) for v in a]
+
+    info = (getattr(s, "peer_info", None) or {}).get((point.sensor_id, point.variable), {})
+    peer_ids = info.get("peers", [])
+    names = {g["site_no"]: g["name"].replace("Illinois R at ", "") for g in _network()}
 
     return {
         "t": [str(x)[:16] for x in subject["timestamp"]],
         "v": clean(subject[col].to_numpy()),
         "peers": clean(peers.to_numpy()),
         "flagged": [bool(x) for x in flagged],
+        "in_segment": [bool(x) for x in in_segment],
         "focus": str(ts)[:16],
         "unit": point.evidence.get("unit", ""),
+        # What the grey line is made of, and whether it counts as evidence.
+        "station_name": names.get(point.sensor_id, point.sensor_id),
+        "peer_names": [names.get(p, p) for p in peer_ids],
+        "peer_agreement": info.get("agreement"),
+        "peers_informative": bool(info.get("informative", False)),
     }
+
+
+def _network() -> list[dict]:
+    try:
+        from domains.hydrology import ILLINOIS_RIVER_NETWORK
+        return list(ILLINOIS_RIVER_NETWORK)
+    except ImportError:
+        return []
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -211,9 +211,18 @@ function reasons(p) {
   if (e.robust_z_local !== null && e.robust_z_local !== undefined && e.local_median !== null)
     out.push(`Normal for this gauge around this time is about <strong>${fmt(e.local_median, 2)} ${u}</strong>; this reading is ${fmt(e.robust_z_local, 1)}× further from that than usual.`);
   if (e.network_residual_z !== null && e.network_residual_z !== undefined) {
-    out.push(Math.abs(e.network_residual_z) <= 1.5
-      ? `The other gauges on the river moved the same way, which suggests this is a <strong>real river event</strong>, not a fault.`
-      : `The other gauges on the river did <strong>not</strong> move the same way, which points to a problem at this gauge.`);
+    if (e.peers_informative) {
+      out.push(Math.abs(e.network_residual_z) <= 1.5
+        ? `The other stations moved the same way at the same time, which suggests a <strong>real river event</strong>, not a fault.`
+        : `The other stations did <strong>not</strong> move the same way, which points to a problem at this station.`);
+    } else {
+      // Say so plainly rather than stay silent: an analyst who sees the grey
+      // line should know whether to read anything into it.
+      out.push(`The other stations are <strong>not a reliable comparison</strong> for ` +
+        `${niceVar(p.variable).toLowerCase()} here — they usually don't rise and fall with this one ` +
+        `(measured agreement ${fmt(e.peer_agreement, 2)}; 0.4 or more counts as reliable). ` +
+        `This call rests on the station's own history.`);
+    }
   }
   if (p.detector === 'flatline' && p.run_length > 1)
     out.push(`The sensor reported the identical value for <strong>${p.run_length} hours</strong> in a row.`);
@@ -241,13 +250,9 @@ function card(p) {
     </div>
 
     <figure>
-      <figcaption>Three days either side of this reading. The marked point is the one in question.</figcaption>
+      <figcaption>Three days either side of the reading you are deciding on.</figcaption>
       ${chart(p)}
-      <div class="legend">
-        <span class="key"><span class="swatch" style="background:var(--series-1)"></span>This station</span>
-        <span class="key"><span class="swatch" style="background:var(--peers);height:0;border-top:2px dashed var(--peers)"></span>Other stations (typical)</span>
-        <span class="key"><span class="dot" style="background:var(--critical)"></span>The reading in question</span>
-      </div>
+      ${legend(p)}
     </figure>
 
     <textarea id="why-${p.id}" placeholder="Why? For example: 'gauge was serviced that week', 'storm on the 12th', 'sensor fouled by algae'. What you write here is kept and reused."></textarea>
@@ -257,6 +262,40 @@ function card(p) {
       <span class="hint">Confirming marks it for repair. Rejecting keeps the original reading.</span>
     </div>
   </div>`;
+}
+
+/* Every mark on the chart has a legend entry, and the grey line says exactly
+   what it is made of -- which stations, combined how -- and whether it counts
+   as evidence here. */
+function legend(p) {
+  const s = p.series || {};
+  const nOther = (s.flagged || []).filter(Boolean).length - 1;
+  const names = s.peer_names || [];
+  const peerText = !names.length ? '' :
+    `Median of ${names.length === 1 ? 'the other station' : 'the other ' + names.length + ' stations'}` +
+    ` measuring this (${names.join(', ')}), same hour` +
+    (s.peers_informative ? ' — usually tracks this station'
+                         : ' — <em>for context only; they usually don\'t move with this station</em>');
+  const ring = '<svg width="12" height="12" aria-hidden="true"><circle cx="6" cy="6" r="4" ' +
+               'fill="var(--surface)" stroke="var(--text-secondary)" stroke-width="1.5"/></svg>';
+  return `<div class="legend">
+    <span class="key"><span class="swatch" style="background:var(--series-1)"></span>This station${s.station_name ? ' (' + s.station_name + ')' : ''}</span>
+    ${peerText ? `<span class="key"><span class="swatch" style="height:0;border-top:2px dashed var(--peers);opacity:${s.peers_informative ? 1 : .6}"></span>${peerText}</span>` : ''}
+    <span class="key"><span class="dot" style="background:var(--critical)"></span>The reading you are deciding on</span>
+    ${nOther > 0 ? `<span class="key">${ring}Other flagged readings nearby (${nOther}) — shown for context, not part of this decision</span>` : ''}
+    ${segmentNote(s)}
+  </div>`;
+}
+
+/* A shaded band only reads as a band if it has an edge. When the whole window
+   lies inside a drift period the shading fills the background uniformly and is
+   invisible, so the legend says it in words instead. */
+function segmentNote(s) {
+  const seg = s.in_segment || [];
+  if (!seg.some(Boolean)) return '';
+  if (seg.every(Boolean))
+    return `<span class="key">This whole window lies inside a period being checked separately for gauge drift (listed in step 2).</span>`;
+  return `<span class="key"><span class="swatch" style="width:14px;height:10px;background:var(--text-secondary);opacity:.25"></span>Shaded: a period being checked separately for gauge drift</span>`;
 }
 
 /* One series plus a peer reference. Robust y-scale: a single extreme value must
@@ -288,12 +327,21 @@ function chart(p) {
          fill="var(--critical)" stroke="var(--surface)" stroke-width="2"/>` : '';
   const others = s.flagged.map((f, i) =>
     f && i !== fi && s.v[i] !== null
-      ? `<circle cx="${X(i).toFixed(1)}" cy="${Y(s.v[i]).toFixed(1)}" r="2.6" fill="var(--serious)" opacity="0.8"/>` : ''
+      ? `<circle cx="${X(i).toFixed(1)}" cy="${Y(s.v[i]).toFixed(1)}" r="3.4" fill="var(--surface)" stroke="var(--text-secondary)" stroke-width="1.4"/>` : ''
   ).join('');
+  let bands = '', i0 = 0;
+  const seg = s.in_segment || [];
+  while (i0 < n) {
+    if (seg[i0]) { let j = i0; while (j < n && seg[j]) j++;
+      bands += `<rect x="${X(i0).toFixed(1)}" y="16" width="${Math.max(2, X(j - 1) - X(i0)).toFixed(1)}"
+        height="${(H - P - 16).toFixed(1)}" fill="var(--text-secondary)" opacity="0.10"/>`;
+      i0 = j; } else i0++;
+  }
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img"
       aria-label="Readings around the flagged point, with other stations for comparison">
+    ${bands}
     <line x1="${P}" y1="${H - P}" x2="${W - 12}" y2="${H - P}" stroke="var(--line-strong)"/>
-    <path d="${line(s.peers)}" fill="none" stroke="var(--peers)" stroke-width="2" stroke-dasharray="5 4"/>
+    <path d="${line(s.peers)}" fill="none" stroke="var(--peers)" stroke-width="${s.peers_informative ? 2 : 1.25}" stroke-dasharray="5 4" opacity="${s.peers_informative ? 1 : .55}"/>
     <path d="${line(s.v)}"     fill="none" stroke="var(--series-1)" stroke-width="2"/>
     ${others}${focus}
     <text x="${P}" y="18" font-size="11" fill="var(--text-secondary)">${fmt(hi, 1)}</text>

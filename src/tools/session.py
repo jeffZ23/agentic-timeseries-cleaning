@@ -49,6 +49,9 @@ class CleaningSession:
     # consult it if present; the agent never sees it. This is how prior human
     # judgement changes what gets flagged, not just what gets filtered after.
     policy: object | None = None
+    # Per (sensor, variable): does the rest of the network track this station?
+    # Filled by point extraction; read by the interface.
+    peer_info: dict | None = None
 
     def detector_params(self, detector: str, sensor_id: str, variable: str, **defaults) -> dict:
         """Effective parameters for one series, honouring any memory override."""
@@ -103,7 +106,7 @@ class CleaningSession:
 
     def clean_frame(self) -> pd.DataFrame:
         """The cleaned panel with helper columns stripped, ready to score/export."""
-        drop = self.flag_columns() + [ORIGINAL_VALUE]
+        drop = self.flag_columns() + [ORIGINAL_VALUE, "spike_z", "spike_local_median"]
         cols = [c for c in self.frame.columns if c not in drop]
         return self.frame[cols].copy()
 

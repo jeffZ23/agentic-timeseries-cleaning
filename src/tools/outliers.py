@@ -22,6 +22,42 @@ from tools.session import CleaningSession, timed
 _MAD_TO_SIGMA = 1.4826  # makes MAD a consistent estimator of sigma for normals
 
 
+def _reporting_step(values: np.ndarray) -> float | None:
+    """Smallest change this instrument reports, estimated from the data."""
+    finite = values[np.isfinite(values)]
+    if finite.size < 50:
+        return None
+    gaps = np.diff(np.unique(finite))
+    gaps = gaps[gaps > 1e-9]
+    return float(np.median(gaps)) if gaps.size else None
+
+
+def _sigma_floor(values: np.ndarray) -> float | None:
+    """The smallest spread a spike should be measured against.
+
+    The series' typical hour-to-hour change (standard deviation of hourly
+    differences, trimmed to the 1st-99th percentile so the spikes being hunted
+    cannot inflate it), and never less than one reporting step.
+
+    One reporting step alone is too small a floor: it turned previously skipped
+    flat windows into hypersensitive ones, and a river rising 0.05 ft in an hour
+    -- five steps, and entirely normal -- was flagged. Compared on the golden
+    set (which has ground truth), this floor raised spike precision from 0.56 to
+    0.70 at unchanged recall, and cut flags on the real Illinois River record
+    from 1,594 to 730.
+    """
+    finite = values[np.isfinite(values)]
+    if finite.size < 50:
+        return None
+    step = _reporting_step(values) or 0.0
+    d = np.abs(np.diff(finite))
+    lo, hi = np.percentile(d, [1, 99])
+    core = d[(d >= lo) & (d <= hi)]
+    typical = float(core.std()) if core.size else 0.0
+    floor = max(step, typical)
+    return floor if floor > 1e-9 else None
+
+
 def _hampel(values: np.ndarray, window: int, n_sigma: float):
     """Return (is_outlier, rolling_median) via a centered Hampel filter."""
     s = pd.Series(values)
@@ -30,11 +66,23 @@ def _hampel(values: np.ndarray, window: int, n_sigma: float):
         window, center=True, min_periods=max(3, window // 3)
     ).median()
     sigma = _MAD_TO_SIGMA * mad
-    # Guard against zero MAD in flat regions (handled by detect_flatlines).
-    sigma = sigma.replace(0.0, np.nan)
+
+    # Floor the spread at the series' typical hour-to-hour change. A local
+    # spread below that is an artefact of quantisation on a calm stretch, not
+    # a measurement of how variable the channel is. On calm stretches of real Illinois River data more than half
+    # of a 25-hour window is identical, the MAD collapses, and one reporting
+    # step above the median scored z = 9.5e12 -- a "sudden jump" of 0.025 mg/L.
+    #
+    # The earlier guard, `replace(0.0, nan)`, never fired: rolling-median
+    # arithmetic leaves ~1e-15 rather than an exact zero. Flooring is correct
+    # where that guard was only ever lucky.
+    floor = _sigma_floor(values)
+    if floor is not None:
+        sigma = sigma.clip(lower=floor)
+    sigma = sigma.where(sigma > 1e-9)
     deviation = (s - med).abs() / sigma
     is_outlier = (deviation > n_sigma).fillna(False).to_numpy()
-    return is_outlier, med.to_numpy()
+    return is_outlier, med.to_numpy(), deviation.to_numpy()
 
 
 @timed
@@ -77,6 +125,8 @@ def detect_outliers(
     n_episode_spared = 0
     n_series_adjusted = 0
     values = df["value"].to_numpy(dtype=float)
+    spike_z = np.full(len(df), np.nan)
+    spike_med = np.full(len(df), np.nan)
 
     for (sensor, variable), pos in session.groups():
         # Memory may have tightened or loosened this series specifically.
@@ -92,7 +142,12 @@ def detect_outliers(
         block = values[pos]
         if np.isfinite(block).sum() < p["window"]:
             continue
-        candidate, _ = _hampel(block, int(p["window"]), float(p["n_sigma"]))
+        candidate, local_med, deviation = _hampel(block, int(p["window"]), float(p["n_sigma"]))
+        # Keep the detector's own numbers so the review card can show the
+        # evidence that actually raised the flag, not a separately computed
+        # approximation that may contradict it.
+        spike_z[pos] = deviation
+        spike_med[pos] = local_med
         n_candidates += int(candidate.sum())
 
         confirmed = candidate.copy()
@@ -114,6 +169,8 @@ def detect_outliers(
 
     if drop_to_nan:
         df["value"] = values
+    df["spike_z"] = spike_z
+    df["spike_local_median"] = spike_med
 
     return {
         "window": window,

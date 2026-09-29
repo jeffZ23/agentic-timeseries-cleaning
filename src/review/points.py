@@ -31,6 +31,7 @@ import numpy as np
 import pandas as pd
 
 from domain import VALID_RANGES
+from review.peers import peer_agreement
 from tools.session import ORIGINAL_VALUE, CleaningSession
 
 # Findings that are genuinely about ONE reading, and so get one label each.
@@ -174,6 +175,10 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
 
     col = ORIGINAL_VALUE if ORIGINAL_VALUE in df.columns else "value"
     residuals = _network_residual(df, col)
+    # Measured once per run and kept on the session, so the interface can say
+    # whether the neighbour trace it draws is evidence or only context.
+    agreement = peer_agreement(df, col)
+    session.peer_info = agreement
 
     points: list[AnomalyPoint] = []
     for (sensor, variable), pos in session.groups():
@@ -206,6 +211,9 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
             .rolling(49, center=True, min_periods=8).median().to_numpy() * 1.4826
         )
 
+        dz = block["spike_z"].to_numpy(dtype=float) if "spike_z" in block else None
+        dmed = block["spike_local_median"].to_numpy(dtype=float) if "spike_local_median" in block else None
+
         for flag_col in present:
             detector = REVIEWABLE_FLAGS[flag_col]
             mask = block[flag_col].to_numpy(dtype=bool)
@@ -213,12 +221,19 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
                 for offset, i in enumerate(range(start, end)):
                     value = float(values[i]) if np.isfinite(values[i]) else None
                     ls = local_mad[i] if np.isfinite(local_mad[i]) and local_mad[i] > 1e-9 else series_scale
+                    lm = float(local_med[i]) if np.isfinite(local_med[i]) else None
+                    lz = None if value is None or lm is None else abs(value - lm) / ls
+                    # For a spike, report the detector's own baseline and score:
+                    # the card must show the evidence that raised the flag.
+                    if detector == "spike" and dz is not None and np.isfinite(dz[i]):
+                        lz = float(dz[i])
+                        if dmed is not None and np.isfinite(dmed[i]):
+                            lm = float(dmed[i])
                     ev = {
                         "value": None if value is None else round(value, 4),
                         "series_median": round(med, 4),
-                        "local_median": None if not np.isfinite(local_med[i]) else round(float(local_med[i]), 4),
-                        "robust_z_local": None if value is None or not np.isfinite(local_med[i])
-                                          else round(abs(value - float(local_med[i])) / ls, 2),
+                        "local_median": None if lm is None else round(lm, 4),
+                        "robust_z_local": None if lz is None else round(lz, 2),
                         "robust_z_series": None if value is None else round(abs(value - med) / series_scale, 2),
                         "network_residual_z": None if not np.isfinite(resid_series[i])
                                               else round(float(resid_series[i]), 2),
@@ -228,6 +243,10 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
                         "hour": int(pd.Timestamp(stamps[i]).hour),
                         "month": int(pd.Timestamp(stamps[i]).month),
                         "out_of_range": bool(value is not None and (value < lo or value > hi)),
+                        "peer_agreement": agreement.get((sensor, variable), {}).get("agreement"),
+                        "peers_informative": bool(
+                            agreement.get((sensor, variable), {}).get("informative", False)
+                        ),
                     }
                     p = AnomalyPoint(
                         id=_point_id(sensor, variable, str(pd.Timestamp(stamps[i])), detector),
@@ -268,9 +287,12 @@ def prior_confidence(p: AnomalyPoint) -> float:
             c -= 0.12
 
     # ...but only if the neighbouring gauges disagree. A reading that moves
-    # with the rest of the river is a real event, however extreme.
+    # with the rest of the river is a real event, however extreme -- provided
+    # the neighbours normally move with this station at all. Where they do not
+    # (measured agreement below 0.4), their behaviour says nothing about this
+    # reading and must not move the score in either direction.
     nz = ev.get("network_residual_z")
-    if nz is not None:
+    if nz is not None and ev.get("peers_informative"):
         if abs(nz) <= 1.5:
             c -= 0.22
         elif abs(nz) >= 5:
@@ -311,6 +333,8 @@ def feature_matrix(points: list[AnomalyPoint]) -> np.ndarray:
     for i, p in enumerate(points):
         for j, key in enumerate(FEATURES):
             v = p.evidence.get(key)
+            if key == "network_residual_z" and not p.evidence.get("peers_informative"):
+                v = None
             raw[i, j] = 0.0 if v is None else float(v)
     raw[:, FEATURES.index("run_length")] = np.log1p(raw[:, FEATURES.index("run_length")])
     mu = raw.mean(axis=0)
