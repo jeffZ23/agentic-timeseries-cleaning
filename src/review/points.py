@@ -162,6 +162,38 @@ def _network_residual(df: pd.DataFrame, col: str) -> dict[str, pd.DataFrame]:
     return out
 
 
+def _typical_change(series: np.ndarray, hours: int) -> float | None:
+    """How much this series typically changes over `hours` consecutive hours.
+
+    The median, across the whole record, of (max - min) within a rolling window
+    of that length. It is measured over the full record rather than locally
+    because a local window around a stuck stretch is dominated by the stuck
+    readings themselves -- which is exactly what made the previous "usual
+    variation" collapse and fall back to the seasonal range (13 C).
+    """
+    s = pd.Series(series)
+    if s.notna().sum() < 100:
+        return None
+    h = int(min(72, max(3, hours)))
+    r = s.rolling(h, min_periods=max(2, h // 2))
+    rng = (r.max() - r.min()).to_numpy()
+    rng = rng[np.isfinite(rng)]
+    return float(np.median(rng)) if rng.size else None
+
+
+def _peer_medians(df: pd.DataFrame, col: str) -> dict[str, pd.DataFrame]:
+    """Per variable: for each gauge, the median of the *other* gauges' readings."""
+    out: dict[str, pd.DataFrame] = {}
+    for variable, block in df.groupby("variable"):
+        wide = block.pivot_table(index="timestamp", columns="sensor_id", values=col, aggfunc="median")
+        if wide.shape[1] < 2:
+            continue
+        out[variable] = pd.DataFrame(
+            {s: wide[[c for c in wide.columns if c != s]].median(axis=1) for s in wide.columns}
+        )
+    return out
+
+
 def extract_points(session: CleaningSession, max_points: int = 60000) -> list[AnomalyPoint]:
     """Turn flagged cells into labelled-candidate points with evidence.
 
@@ -175,6 +207,7 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
 
     col = ORIGINAL_VALUE if ORIGINAL_VALUE in df.columns else "value"
     residuals = _network_residual(df, col)
+    peer_meds = _peer_medians(df, col)
     # Measured once per run and kept on the session, so the interface can say
     # whether the neighbour trace it draws is evidence or only context.
     agreement = peer_agreement(df, col)
@@ -203,6 +236,13 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
             else np.full(len(stamps), np.nan)
         )
 
+        pm_frame = peer_meds.get(variable)
+        peer_med = (
+            pm_frame[sensor].reindex(pd.DatetimeIndex(stamps)).to_numpy()
+            if pm_frame is not None and sensor in pm_frame.columns
+            else np.full(len(stamps), np.nan)
+        )
+
         # Local (rolling) baseline: what "normal" looks like right around here.
         s = pd.Series(plausible)
         local_med = s.rolling(49, center=True, min_periods=8).median().to_numpy()
@@ -218,6 +258,13 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
             detector = REVIEWABLE_FLAGS[flag_col]
             mask = block[flag_col].to_numpy(dtype=bool)
             for run_i, (start, end) in enumerate(_runs(mask)):
+                peer_change = own_typical = peer_typical = None
+                if detector == "flatline":
+                    seg = peer_med[start:end]
+                    if np.isfinite(seg).sum() >= 2:
+                        peer_change = float(np.nanmax(seg) - np.nanmin(seg))
+                    own_typical = _typical_change(plausible, end - start)
+                    peer_typical = _typical_change(peer_med, end - start)
                 for offset, i in enumerate(range(start, end)):
                     value = float(values[i]) if np.isfinite(values[i]) else None
                     ls = local_mad[i] if np.isfinite(local_mad[i]) and local_mad[i] > 1e-9 else series_scale
@@ -234,6 +281,18 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
                         "series_median": round(med, 4),
                         "local_median": None if lm is None else round(lm, 4),
                         "robust_z_local": None if lz is None else round(lz, 2),
+                        # The spread the score was measured against. Showing
+                        # only the ratio ("2.7x") hid both numbers needed to
+                        # check it.
+                        "usual_variation": None if detector == "flatline" or lz is None or lz <= 0
+                                           or value is None or lm is None
+                                           else round(abs(value - lm) / lz, 4),
+                        # Stuck-sensor evidence: change over the stretch's own
+                        # duration, for this gauge normally and for the others
+                        # during the stretch and normally.
+                        "own_typical_change": None if own_typical is None else round(own_typical, 4),
+                        "peer_change_during_run": None if peer_change is None else round(peer_change, 4),
+                        "peer_typical_change": None if peer_typical is None else round(peer_typical, 4),
                         "robust_z_series": None if value is None else round(abs(value - med) / series_scale, 2),
                         "network_residual_z": None if not np.isfinite(resid_series[i])
                                               else round(float(resid_series[i]), 2),
@@ -260,7 +319,7 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
                         run_length=end - start,
                         run_position=offset,
                     )
-                    p.confidence = prior_confidence(p)
+                    p.confidence = round(prior_confidence(p), 3)
                     p.verdict = classify(p.confidence)
                     points.append(p)
                     if len(points) >= max_points:
@@ -275,6 +334,24 @@ def prior_confidence(p: AnomalyPoint) -> float:
 
     if ev.get("out_of_range"):
         c = max(c, 0.95)
+
+    if p.detector == "flatline":
+        # A stuck sensor usually freezes at a perfectly ordinary value, so how
+        # far the reading is from normal says nothing about it, and neither
+        # does whether its level matches the other stations. Both rules were
+        # applied here before and pushed genuine stuck sensors toward
+        # "probably fine". What does bear on it: did the other stations keep
+        # changing during the stretch while this one sat still?
+        # Compare the other stations with *themselves*: their change during
+        # the stretch against how much they usually change over that long.
+        change = ev.get("peer_change_during_run")
+        typical = ev.get("peer_typical_change")
+        if ev.get("peers_informative") and change is not None and typical:
+            if change >= 0.5 * typical:
+                c += 0.15          # the river moved as usual; this sensor did not
+            elif change <= 0.25 * typical:
+                c -= 0.15          # the whole river was unusually still
+        return float(min(0.99, max(0.02, c)))
 
     # Departure from the local baseline is direct evidence of a fault...
     z = ev.get("robust_z_local")

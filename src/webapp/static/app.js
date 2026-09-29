@@ -206,29 +206,58 @@ function severity(p) {
    reviewer can check the claim rather than trust it. */
 function reasons(p) {
   const e = p.evidence || {}, out = [];
-  const u = unit(p.variable);
+  const u = unit(p.variable), name = niceVar(p.variable).toLowerCase();
+  const v = p.value, normal = e.local_median, usual = e.usual_variation;
+  const n = (x, d = 2) => `${fmt(x, d)} ${u}`.trim();
+
   if (e.out_of_range)
-    out.push(`This value is outside what is physically possible for ${niceVar(p.variable).toLowerCase()}.`);
-  if (e.robust_z_local !== null && e.robust_z_local !== undefined && e.local_median !== null)
-    out.push(`Normal for this gauge around this time is about <strong>${fmt(e.local_median, 2)} ${u}</strong>; this reading is ${fmt(e.robust_z_local, 1)}× further from that than usual.`);
+    out.push(`This value is outside what is physically possible for ${name}.`);
+
+  if (p.detector === 'flatline') {
+    // Judged on stillness, against like-for-like baselines over the same
+    // number of hours.
+    const L = p.run_length, own = e.own_typical_change;
+    out.push(`The sensor reported exactly <strong>${n(v)}</strong> for <strong>${L} hours</strong> in a row` +
+      (own ? `. Over a typical ${L} hours this gauge changes by about <strong>${n(own)}</strong>.` : '.'));
+    if (normal !== null && normal !== undefined)
+      out.push(`The value itself is ordinary for this time (normal here is about ${n(normal)}) — ` +
+               `what is unusual is that it never changed.`);
+    const ch = e.peer_change_during_run, pt = e.peer_typical_change;
+    if (!e.peers_informative) {
+      out.push(`The other stations are <strong>not a reliable comparison</strong> for ${name} here — they usually ` +
+               `don't rise and fall with this one (measured agreement ${fmt(e.peer_agreement, 2)}; 0.4 or more counts as reliable). ` +
+               `This call rests on the station's own history.`);
+    } else if (ch !== null && ch !== undefined && pt) {
+      const cmp = `the other stations changed by <strong>${n(ch)}</strong>; over a typical ${L} hours they change by about ${n(pt)}`;
+      out.push(ch >= 0.5 * pt
+        ? `During those hours ${cmp}. The river moved about as usual while this sensor did not move at all — that points to a <strong>stuck sensor</strong>.`
+        : ch <= 0.25 * pt
+          ? `During those hours ${cmp}. The whole river was unusually still, so a <strong>genuinely calm period</strong> is plausible.`
+          : `During those hours ${cmp} — quieter than usual but not still, so this is not decisive either way.`);
+    }
+    return out;
+  }
+
+  // Every other check: show the gap and the usual variation, not just their ratio.
+  if (normal !== null && normal !== undefined && v !== null && usual) {
+    const gap = Math.abs(v - normal), dir = v > normal ? 'above' : 'below';
+    out.push(`Normal here is about <strong>${n(normal)}</strong>, and readings usually vary by about ` +
+             `±${n(usual, usual < 1 ? 3 : 1)} around that. This reading is <strong>${n(gap)} ${dir}</strong> normal — ` +
+             `about <strong>${fmt(gap / usual, 1)} times</strong> the usual variation.`);
+  }
   if (e.network_residual_z !== null && e.network_residual_z !== undefined) {
     if (e.peers_informative) {
       out.push(Math.abs(e.network_residual_z) <= 1.5
-        ? `The other stations moved the same way at the same time, which suggests a <strong>real river event</strong>, not a fault.`
-        : `The other stations did <strong>not</strong> move the same way, which points to a problem at this station.`);
+        ? `The other stations showed the same change at the same time, which suggests a <strong>real river event</strong>, not a fault.`
+        : `The other stations did <strong>not</strong> show this change, which points to a problem at this station.`);
     } else {
-      // Say so plainly rather than stay silent: an analyst who sees the grey
-      // line should know whether to read anything into it.
-      out.push(`The other stations are <strong>not a reliable comparison</strong> for ` +
-        `${niceVar(p.variable).toLowerCase()} here — they usually don't rise and fall with this one ` +
-        `(measured agreement ${fmt(e.peer_agreement, 2)}; 0.4 or more counts as reliable). ` +
-        `This call rests on the station's own history.`);
+      out.push(`The other stations are <strong>not a reliable comparison</strong> for ${name} here — they usually ` +
+               `don't rise and fall with this one (measured agreement ${fmt(e.peer_agreement, 2)}; 0.4 or more counts as reliable). ` +
+               `This call rests on the station's own history.`);
     }
   }
-  if (p.detector === 'flatline' && p.run_length > 1)
-    out.push(`The sensor reported the identical value for <strong>${p.run_length} hours</strong> in a row.`);
-  if (p.detector === 'spike' && p.run_length > 1)
-    out.push(`Part of a ${p.run_length}-hour run of unusual readings.`);
+  if (p.run_length > 1)
+    out.push(`It is part of a ${p.run_length}-hour run of flagged readings.`);
   return out;
 }
 
