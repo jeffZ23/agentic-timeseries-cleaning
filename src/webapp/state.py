@@ -150,26 +150,78 @@ class AppState:
             p.label_reason = r.reason
             p.labeled_by = r.reviewer
             p.labeled_at = r.decided_at
-            p.label_source = "ledger"
+            # Keep the distinction: an answer extended across a stretch settles
+            # the reading, but must not later act as an independent anchor for
+            # label propagation, or one click would outvote many.
+            p.label_source = "stretch" if r.source == "stretch" else "ledger"
             settled += 1
         return settled
 
+    # -- stretches ------------------------------------------------------------
+
+    def stretch_of(self, point: AnomalyPoint) -> list[AnomalyPoint]:
+        """Every point in the same contiguous flagged run as `point`, itself included."""
+        return sorted(
+            (p for p in self.points
+             if p.sensor_id == point.sensor_id and p.variable == point.variable
+             and p.detector == point.detector and p.run_index == point.run_index),
+            key=lambda p: p.timestamp,
+        )
+
+    def stretch_info(self, point: AnomalyPoint) -> dict:
+        """What the interface needs to state the stretch in words and draw it."""
+        run = self.stretch_of(point)
+        values = sorted({round(p.value, 4) for p in run if p.value is not None})
+        return {
+            "run_start": run[0].timestamp if run else point.timestamp,
+            "run_end": run[-1].timestamp if run else point.timestamp,
+            "run_length": len(run),
+            "run_distinct_values": values[:3],
+            "run_n_decided": sum(1 for p in run if p.id != point.id and p.is_labeled),
+        }
+
     # -- review actions ------------------------------------------------------
 
-    def label_point(self, point_id: str, label: str, reason: str) -> dict:
-        """Record one point label, persist it, and re-score the rest."""
+    def label_point(self, point_id: str, label: str, reason: str, scope: str = "point") -> dict:
+        """Record one point label, optionally extend it to its stretch, and re-score.
+
+        The analyst always judges one reading. With `scope="stretch"` they have
+        additionally chosen -- seeing the whole run plotted and counted -- to
+        apply the same answer to every reading in that contiguous flagged run.
+        Without it, the other ten readings of an 11-hour stuck stretch stayed
+        undecided and, crowded out of the balanced queue, were never asked
+        about: only the one answered reading would ever have been repaired.
+
+        Readings in the stretch that someone already decided keep their answer.
+        """
         target = next((p for p in self.points if p.id == point_id), None)
         if target is None:
             return {"ok": False, "error": "unknown point"}
 
+        now = _dt.datetime.now().isoformat(timespec="seconds")
         target.label = label
         target.label_reason = reason
         target.labeled_by = self.reviewer
-        target.labeled_at = _dt.datetime.now().isoformat(timespec="seconds")
+        target.labeled_at = now
         target.label_source = "human"
 
         if self.memory is not None:
             self.memory.record_point(target, self.session_id, source="human")
+
+        applied = 0
+        if scope == "stretch":
+            note = f"[applied from answer at {target.timestamp[:16]}] {reason}".strip()
+            for mate in self.stretch_of(target):
+                if mate.id == target.id or mate.is_labeled:
+                    continue
+                mate.label = label
+                mate.label_reason = note
+                mate.labeled_by = self.reviewer
+                mate.labeled_at = now
+                mate.label_source = "stretch"
+                if self.memory is not None:
+                    self.memory.record_point(mate, self.session_id, source="stretch")
+                applied += 1
 
         # Each label immediately re-scores similar unlabelled points, so the
         # next question the analyst is asked is better than the last.
@@ -183,6 +235,7 @@ class AppState:
 
         return {
             "ok": True,
+            "applied_to_stretch": applied,
             "propagated": prop.get("n_updated", 0),
             "labeled": sum(1 for p in self.points if p.is_human_labeled),
             "remaining": len(self.queue),

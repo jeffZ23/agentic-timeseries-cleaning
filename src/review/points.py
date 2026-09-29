@@ -487,6 +487,7 @@ def summarize_points(points: list[AnomalyPoint]) -> dict:
         "n_points": len(points),
         "n_labeled": sum(1 for p in points if p.is_labeled),
         "n_human_labeled": sum(1 for p in points if p.is_human_labeled),
+        "n_stretch_applied": sum(1 for p in points if p.label_source == "stretch"),
         "by_detector": by_detector,
         "by_verdict": by_verdict,
     }

@@ -49,6 +49,13 @@ DEFAULT_DB = Path("knowledge/memory.sqlite")
 # by recalling memory is excluded, or it would learn from its own echoes.
 PRIMARY_SOURCES = ("human", "oracle")
 
+# An answer an analyst chose to extend to the rest of a stretch ("apply to all
+# 11 readings"). It is a real decision about each of those readings -- they are
+# repaired, and never asked about again -- but it is ONE judgement, so it must
+# not count as eleven independent votes when calibrating a detector.
+STRETCH_SOURCE = "stretch"
+RECALL_SOURCES = PRIMARY_SOURCES + (STRETCH_SOURCE,)
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS decisions (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,6 +89,7 @@ class Recall:
     decided_at: str = ""
     n_decisions: int = 0
     conflict: bool = False       # reviewers disagreed; do not auto-apply
+    source: str = ""             # human | oracle | stretch
 
 
 # Bounds on how far calibration may move a threshold. Memory may make a detector
@@ -291,10 +299,10 @@ class MemoryStore:
         third opinion, not a coin flip on insertion order.
         """
         rows = self._conn.execute(
-            """SELECT verdict, reviewer, reason, created_at FROM decisions
-               WHERE event_id = ? AND source IN (?, ?)
+            """SELECT verdict, reviewer, reason, created_at, source FROM decisions
+               WHERE event_id = ? AND source IN (?, ?, ?)
                ORDER BY created_at DESC""",
-            (event_id, *PRIMARY_SOURCES),
+            (event_id, *RECALL_SOURCES),
         )
         if not rows:
             return Recall(verdict=None)
@@ -307,6 +315,7 @@ class MemoryStore:
             decided_at=latest[3],
             n_decisions=len(rows),
             conflict=len(verdicts) > 1,
+            source=latest[4],
         )
 
     def apply_recall(self, events: list[AnomalyEvent]) -> dict:
@@ -438,7 +447,13 @@ class MemoryStore:
         return out
 
     def stats(self) -> dict:
-        n, = self._conn.execute("SELECT COUNT(*) FROM decisions")[0]
+        # "Decisions" counts judgements actually made. Answers extended to a
+        # stretch are reported separately, or one click on an 11-hour stuck run
+        # would read as eleven decisions.
+        n, = self._conn.execute(
+            "SELECT COUNT(*) FROM decisions WHERE source IN (?, ?)", PRIMARY_SOURCES
+        )[0]
+        covered, = self._conn.execute("SELECT COUNT(*) FROM decisions")[0]
         reviewers, = self._conn.execute(
             "SELECT COUNT(DISTINCT reviewer) FROM decisions WHERE source IN (?, ?)",
             PRIMARY_SOURCES,
@@ -446,7 +461,12 @@ class MemoryStore:
         sessions, = self._conn.execute(
             "SELECT COUNT(DISTINCT session_id) FROM decisions"
         )[0]
-        return {"n_decisions": n, "n_reviewers": reviewers, "n_sessions": sessions}
+        return {
+            "n_decisions": n,
+            "n_readings_covered": covered,
+            "n_reviewers": reviewers,
+            "n_sessions": sessions,
+        }
 
     # -- policy: what detection should do differently --------------------------
 

@@ -195,6 +195,7 @@ class Handler(BaseHTTPRequestHandler):
                 for p in STATE.queue[:limit]:
                     d = p.to_dict()
                     d["series"] = context_series(p)
+                    d["stretch"] = STATE.stretch_info(p)
                     out.append(d)
                 return self._send({"points": out, "total_open": len(STATE.queue)})
 
@@ -227,8 +228,10 @@ class Handler(BaseHTTPRequestHandler):
 
             if u.path == "/api/label":
                 with STATE.lock:
+                    scope = "stretch" if body.get("scope") == "stretch" else "point"
                     return self._send(STATE.label_point(
-                        body.get("id", ""), body.get("label", ""), body.get("reason", "")))
+                        body.get("id", ""), body.get("label", ""),
+                        body.get("reason", ""), scope=scope))
 
             if u.path == "/api/label_adjustment":
                 with STATE.lock:

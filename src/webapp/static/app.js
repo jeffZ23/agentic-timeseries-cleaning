@@ -174,8 +174,9 @@ async function loadQueue() {
   $('#rev-tiles').innerHTML = [
     tile('Waiting for you', d.total_open),
     tile('You have reviewed', sum.n_human_labeled || 0),
-    tile('Settled automatically', (sum.n_labeled || 0) - (sum.n_human_labeled || 0),
-         'from earlier decisions')
+    tile('Covered by your stretch answers', sum.n_stretch_applied || 0),
+    tile('Settled from earlier sessions',
+         Math.max(0, (sum.n_labeled || 0) - (sum.n_human_labeled || 0) - (sum.n_stretch_applied || 0)))
   ].join('');
 
   if (st.status !== 'ready') {
@@ -255,12 +256,34 @@ function card(p) {
       ${legend(p)}
     </figure>
 
+    ${stretchChoice(p)}
     <textarea id="why-${p.id}" placeholder="Why? For example: 'gauge was serviced that week', 'storm on the 12th', 'sensor fouled by algae'. What you write here is kept and reused."></textarea>
     <div class="decide">
       <button class="action danger"  onclick="decide('${p.id}','anomaly')">Confirm — this is an error</button>
       <button class="action primary" onclick="decide('${p.id}','normal')">Reject — this reading is fine</button>
       <span class="hint">Confirming marks it for repair. Rejecting keeps the original reading.</span>
     </div>
+  </div>`;
+}
+
+/* When the reading is one of a run, say so in words and let the analyst decide
+   whether their answer covers the run. The question is still about one
+   reading; the scope of the answer is explicit, never implied. */
+function stretchChoice(p) {
+  const st = p.stretch || {};
+  if (!(st.run_length > 1)) return '';
+  const u = unit(p.variable), n = st.run_length;
+  const hours = `${st.run_start.slice(5, 16)} to ${st.run_end.slice(5, 16)}`;
+  const what = p.detector === 'flatline' && st.run_distinct_values?.length === 1
+    ? `in a row where the sensor reported exactly <strong>${fmt(st.run_distinct_values[0], 2)} ${u}</strong>`
+    : `in a row that were all flagged as <strong>${(CHECK[p.detector] || p.detector).toLowerCase()}</strong>`;
+  const decided = st.run_n_decided > 0
+    ? ` ${st.run_n_decided} of them already have an answer, which will be kept.` : '';
+  return `<div class="stretch">
+    <p>This reading is <strong>1 of ${n}</strong> ${what} (${hours}, bracketed on the chart).${decided}</p>
+    <label class="check"><input type="checkbox" id="stretch-${p.id}" checked>
+      Apply my answer to all ${n} readings in this stretch</label>
+    <div class="hint">Untick to answer for this one reading only — for example if only part of the stretch looks wrong. The other readings then stay undecided.</div>
   </div>`;
 }
 
@@ -276,13 +299,11 @@ function legend(p) {
     ` measuring this (${names.join(', ')}), same hour` +
     (s.peers_informative ? ' — usually tracks this station'
                          : ' — <em>for context only; they usually don\'t move with this station</em>');
-  const ring = '<svg width="12" height="12" aria-hidden="true"><circle cx="6" cy="6" r="4" ' +
-               'fill="var(--surface)" stroke="var(--text-secondary)" stroke-width="1.5"/></svg>';
   return `<div class="legend">
     <span class="key"><span class="swatch" style="background:var(--series-1)"></span>This station${s.station_name ? ' (' + s.station_name + ')' : ''}</span>
     ${peerText ? `<span class="key"><span class="swatch" style="height:0;border-top:2px dashed var(--peers);opacity:${s.peers_informative ? 1 : .6}"></span>${peerText}</span>` : ''}
-    <span class="key"><span class="dot" style="background:var(--critical)"></span>The reading you are deciding on</span>
-    ${nOther > 0 ? `<span class="key">${ring}Other flagged readings nearby (${nOther}) — shown for context, not part of this decision</span>` : ''}
+    <span class="key"><span class="dot" style="background:var(--critical)"></span>The one reading you are deciding on</span>
+    ${nOther > 0 ? `<span class="key"><svg width="12" height="12" aria-hidden="true"><line x1="6" y1="2" x2="6" y2="10" stroke="var(--text-secondary)" stroke-width="1.5"/></svg>Ticks under the chart: ${nOther} other readings also flagged — separate findings</span>` : ''}
     ${segmentNote(s)}
   </div>`;
 }
@@ -303,7 +324,9 @@ function segmentNote(s) {
 function chart(p) {
   const s = p.series;
   if (!s || !s.t || !s.t.length) return '<div class="muted small">No surrounding data available.</div>';
-  const W = 900, H = 210, P = 34;
+  const W = 900, H = 240, P = 48;
+  const TOP = 24;             // room for the "this reading" callout
+  const AXIS = H - 52;        // plot bottom; below it: ticks, bracket, dates
   const all = [...s.v, ...s.peers].filter(x => x !== null);
   if (!all.length) return '<div class="muted small">No values in this window.</div>';
   const sorted = [...all].sort((a, b) => a - b);
@@ -314,51 +337,78 @@ function chart(p) {
   const pad = (hi - lo) * 0.15; lo -= pad; hi += pad;
   const n = s.t.length;
   const X = i => P + (i / (n - 1 || 1)) * (W - P - 12);
-  const Y = v => H - P - ((Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo)) * (H - P - 16);
+  const Y = v => AXIS - ((Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo)) * (AXIS - TOP);
   const line = arr => { let d = '', pen = false;
     arr.forEach((v, i) => { if (v === null) { pen = false; return; }
       d += (pen ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(v).toFixed(1) + ' '; pen = true; });
     return d; };
   const fi = s.t.indexOf(s.focus);
-  const focus = fi >= 0 && s.v[fi] !== null
-    ? `<line x1="${X(fi).toFixed(1)}" y1="${P - 12}" x2="${X(fi).toFixed(1)}" y2="${H - P}"
-         stroke="var(--critical)" stroke-width="1.5" stroke-dasharray="3 3" opacity="0.75"/>
-       <circle cx="${X(fi).toFixed(1)}" cy="${Y(s.v[fi]).toFixed(1)}" r="5.5"
-         fill="var(--critical)" stroke="var(--surface)" stroke-width="2"/>` : '';
-  const others = s.flagged.map((f, i) =>
-    f && i !== fi && s.v[i] !== null
-      ? `<circle cx="${X(i).toFixed(1)}" cy="${Y(s.v[i]).toFixed(1)}" r="3.4" fill="var(--surface)" stroke="var(--text-secondary)" stroke-width="1.4"/>` : ''
-  ).join('');
+
+  // Drift periods: shaded background, behind everything.
   let bands = '', i0 = 0;
   const seg = s.in_segment || [];
   while (i0 < n) {
     if (seg[i0]) { let j = i0; while (j < n && seg[j]) j++;
-      bands += `<rect x="${X(i0).toFixed(1)}" y="16" width="${Math.max(2, X(j - 1) - X(i0)).toFixed(1)}"
-        height="${(H - P - 16).toFixed(1)}" fill="var(--text-secondary)" opacity="0.10"/>`;
+      bands += `<rect x="${X(i0).toFixed(1)}" y="${TOP}" width="${Math.max(2, X(j - 1) - X(i0)).toFixed(1)}"
+        height="${(AXIS - TOP).toFixed(1)}" fill="var(--text-secondary)" opacity="0.10"/>`;
       i0 = j; } else i0++;
   }
+
+  // Other flagged readings are NOT drawn on the line. On a stuck sensor they
+  // share the focus reading's exact value, so dots on the line looked identical
+  // to the one being decided. They become small ticks under the axis instead.
+  const ticks = s.flagged.map((f, i) => f && i !== fi
+    ? `<line x1="${X(i).toFixed(1)}" y1="${AXIS + 4}" x2="${X(i).toFixed(1)}" y2="${AXIS + 10}"
+         stroke="var(--text-secondary)" stroke-width="1.5"/>` : '').join('');
+
+  // The stretch this reading belongs to, bracketed -- what "apply to all"
+  // would cover.
+  let bracket = '';
+  const st = p.stretch || {};
+  if (st.run_length > 1) {
+    const a = s.t.indexOf(st.run_start.slice(0, 16)), b = s.t.indexOf(st.run_end.slice(0, 16));
+    const xa = X(a >= 0 ? a : 0), xb = X(b >= 0 ? b : n - 1), yb = AXIS + 20;
+    bracket = `<path d="M${xa.toFixed(1)} ${yb - 5} V${yb} H${xb.toFixed(1)} V${yb - 5}"
+        fill="none" stroke="var(--text-primary)" stroke-width="1.5"/>
+      <text x="${((xa + xb) / 2).toFixed(1)}" y="${yb + 14}" font-size="11" text-anchor="middle"
+        fill="var(--text-primary)">this stretch · ${st.run_length} readings</text>`;
+  }
+
+  // The one reading being decided: the only mark on the line, labelled.
+  const focus = fi >= 0 && s.v[fi] !== null
+    ? `<line x1="${X(fi).toFixed(1)}" y1="${TOP - 4}" x2="${X(fi).toFixed(1)}" y2="${AXIS}"
+         stroke="var(--critical)" stroke-width="1.5" stroke-dasharray="3 3" opacity="0.75"/>
+       <circle cx="${X(fi).toFixed(1)}" cy="${Y(s.v[fi]).toFixed(1)}" r="6"
+         fill="var(--critical)" stroke="var(--surface)" stroke-width="2"/>
+       <text x="${X(fi).toFixed(1)}" y="${TOP - 10}" font-size="11" font-weight="600"
+         text-anchor="middle" fill="var(--critical)">this reading · ${s.focus.slice(11)}</text>` : '';
+
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img"
-      aria-label="Readings around the flagged point, with other stations for comparison">
+      aria-label="Readings around the reading being decided, with other stations for comparison">
     ${bands}
-    <line x1="${P}" y1="${H - P}" x2="${W - 12}" y2="${H - P}" stroke="var(--line-strong)"/>
+    <line x1="${P}" y1="${AXIS}" x2="${W - 12}" y2="${AXIS}" stroke="var(--line-strong)"/>
     <path d="${line(s.peers)}" fill="none" stroke="var(--peers)" stroke-width="${s.peers_informative ? 2 : 1.25}" stroke-dasharray="5 4" opacity="${s.peers_informative ? 1 : .55}"/>
-    <path d="${line(s.v)}"     fill="none" stroke="var(--series-1)" stroke-width="2"/>
-    ${others}${focus}
-    <text x="${P}" y="18" font-size="11" fill="var(--text-secondary)">${fmt(hi, 1)}</text>
-    <text x="${P}" y="${H - P - 4}" font-size="11" fill="var(--text-secondary)">${fmt(lo, 1)}</text>
-    <text x="${P}" y="${H - 8}" font-size="11" fill="var(--text-secondary)">${s.t[0]}</text>
-    <text x="${W - 12}" y="${H - 8}" font-size="11" fill="var(--text-secondary)" text-anchor="end">${s.t[n - 1]}</text>
+    <path d="${line(s.v)}" fill="none" stroke="var(--series-1)" stroke-width="2"/>
+    ${ticks}${bracket}${focus}
+    <text x="${P - 6}" y="${TOP + 4}" font-size="11" text-anchor="end" fill="var(--text-secondary)">${fmt(hi, 1)}</text>
+    <text x="${P - 6}" y="${AXIS}" font-size="11" text-anchor="end" fill="var(--text-secondary)">${fmt(lo, 1)}</text>
+    <text x="${P}" y="${H - 4}" font-size="11" fill="var(--text-secondary)">${s.t[0]}</text>
+    <text x="${W - 12}" y="${H - 4}" font-size="11" fill="var(--text-secondary)" text-anchor="end">${s.t[n - 1]}</text>
   </svg>`;
 }
 
 window.decide = async (id, label) => {
   const reason = ($('#why-' + id)?.value || '').trim();
+  const scope = $('#stretch-' + id)?.checked ? 'stretch' : 'point';
   const card = $('#card-' + id);
   if (card) { card.style.opacity = '.45'; card.style.pointerEvents = 'none'; }
-  const r = await post('/api/label', {id, label, reason});
-  if (r.propagated)
-    flash(`Saved. ${r.propagated.toLocaleString()} similar readings were re-scored from this answer.`);
-  else flash('Saved.');
+  const r = await post('/api/label', {id, label, reason, scope});
+  if (!r.ok) { flash('Not saved: ' + (r.error || 'unknown error')); if (card) { card.style.opacity = ''; card.style.pointerEvents = ''; } return; }
+  const parts = [r.applied_to_stretch
+    ? `Saved for this reading and the ${r.applied_to_stretch} others in its stretch.`
+    : 'Saved for this reading only.'];
+  if (r.propagated) parts.push(`${r.propagated.toLocaleString()} similar readings elsewhere were re-scored.`);
+  flash(parts.join(' '));
   loadQueue();
 };
 
