@@ -399,23 +399,33 @@ python src/experiment_lro.py --tag opus --test-existing      # once, at the end
 python src/plot_lro.py nollm opus                            # learning curves
 ```
 
-**Test results** (hour level; "needs review" = flagged readings still left for a person):
+**Test results** (hour level; "needs review" = flagged readings still left for a
+person; LLM rows are the mean of repeated runs, range in brackets):
 
-| Test set | Configuration | Precision | Recall | F1 | False alarms | Needs review |
-|---|---|---|---|---|---|---|
-| 2019, same sites | no memory | 0.49 | 0.39 | 0.43 | 3,871 | 6,275 |
-| | learned, no LLM | 0.73 | 0.36 | 0.48 | 1,288 | 3,948 |
-| | learned + LLM rules | **0.77** | 0.36 | **0.49** | **1,019** | **3,877** |
-| Blacksmith Fork, unseen | no memory | 0.22 | 0.11 | 0.15 | 1,853 | 1,801 |
-| | learned, no LLM | 0.43 | 0.07 | 0.12 | 445 | 517 |
-| | learned + LLM rules | **0.45** | 0.07 | 0.12 | **405** | **498** |
+| Test set | Configuration | Runs | Precision | Recall | F1 | False alarms | Needs review |
+|---|---|---|---|---|---|---|---|
+| 2019, same sites | no memory | 1 | 0.49 | 0.39 | 0.43 | 3,871 | 6,275 |
+| | learned, no LLM | 1 | 0.73 | 0.36 | 0.48 | 1,288 | 3,948 |
+| | learned + Opus 5.5 rules | 3 | **0.77** (0.769-0.771) | 0.35 | 0.49 | **1,023** (1,019-1,026) | 3,589 (2,990-3,901) |
+| | learned + Sonnet 5.5 rules | 1 | **0.77** | 0.36 | 0.49 | **1,013** | 3,895 |
+| Blacksmith Fork, unseen | no memory | 1 | 0.22 | 0.11 | 0.15 | 1,853 | 1,801 |
+| | learned, no LLM | 1 | 0.43 | 0.07 | 0.12 | 445 | 517 |
+| | learned + Opus 5.5 rules | 3 | 0.44 (0.441-0.447) | 0.07 | 0.12 | 412 (405-417) | 494 (488-498) |
+| | learned + Sonnet 5.5 rules | 1 | 0.44 | 0.07 | 0.12 | 409 | 520 |
+
+The statistical learner is deterministic; LLM output varies between runs, so the
+final configuration was repeated three times. `python src/summarize_lro.py` prints
+this table and the cost.
 
 What the cycle showed:
 
-- **Learning mostly buys precision and analyst time.** 443 answers cut false
-  alarms by 74% on 2019 and 78% at the unseen site, and the review queue by
-  38% and 72%, at the cost of 8% (2019) and 38% (new site) of caught faults.
-  LLM rules add a little on top of the statistical learning.
+- **Learning mostly buys precision and analyst time.** About 440 answers cut
+  false alarms by 74% on 2019 and 78% at the unseen site, and the review queue
+  by 38% and 72%, at the cost of 8% (2019) and 38% (new site) of caught faults.
+- **LLM rules add a small but consistent gain.** In all three Opus runs they
+  left about 20% fewer false alarms than statistical learning alone on 2019
+  (1,019-1,026 vs 1,288), and about 7% fewer at the unseen site. Sonnet 5.5
+  matched Opus at half the cost.
 - **Recall is capped by the detectors, not the learning.** The checks ever
   flag only 10% (2018) to 39% (2019) of technician-marked hours. Most
   technician fixes are small offset corrections, ice periods and deleted
@@ -433,9 +443,10 @@ What the cycle showed:
   tightened and added 382 flags, 375 of them false; distilled rules may now only move a detector in the
   direction of their evidence, and only for a whole series.
 
-API use: 42 distillation calls across three runs (about 360k input and 140k
-output tokens); the third run stopped after 10 of 16 rounds when the account
-ran out of credit, so it was not eligible for selection.
+API use: 90 distillation calls over six runs, about $8 in total at Sept 2026
+prices (a run costs about $1.55 with Opus 5.5 and $0.80 with Sonnet 5.5). One
+run stopped after 10 of 16 rounds when the account ran out of credit and was
+not eligible for selection.
 
 ## Testing
 
