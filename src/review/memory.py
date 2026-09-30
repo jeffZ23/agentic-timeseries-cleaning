@@ -452,7 +452,8 @@ class MemoryStore:
         of 8.2-8.4 pinned the stuck-sensor run length for the whole pH series,
         far beyond its evidence; and because it pinned 8 hours after
         calibration had already raised the threshold to 12, a rule learned
-        from false alarms made detection *looser* and added 382 false flags.
+        from false alarms made detection *looser* and added 382 flags, 375 of
+        them false.
 
           * parameters act on a whole series, so the rule's scope must be a
             whole series (detector, sensor, variable) -- nothing narrower

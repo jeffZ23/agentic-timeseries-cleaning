@@ -201,8 +201,10 @@ def main() -> None:
     val, val_truth = load_split(data, "validation")
     analyst = TechnicianReviewer(learn_truth)
 
+    from review.distill import DISTILL_POINTS_SYSTEM
     log: dict = {
-        "config": {**vars(args), "started": _dt.datetime.now().isoformat(timespec="seconds")},
+        "config": {**vars(args), "started": _dt.datetime.now().isoformat(timespec="seconds"),
+                   "distill_prompt": None if args.no_llm else DISTILL_POINTS_SYSTEM},
         "rounds": [],
     }
 

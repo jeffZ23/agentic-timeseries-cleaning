@@ -534,7 +534,7 @@ def propagate_labels(
     validation year over 3: precision 0.71 vs 0.64 at equal recall). A sparse or distant
     neighbourhood barely moves it; many close verdicts that agree do. (The first
     version capped every shift at a small fraction; on the Logan River record
-    463 verdicts then changed no decision at all.) A propagated point is never treated
+    463 verdicts then barely changed a decision.) A propagated point is never treated
     as labelled: it can be re-ranked into a later review batch, and it never
     feeds calibration, or the system would learn from its own guesses.
 

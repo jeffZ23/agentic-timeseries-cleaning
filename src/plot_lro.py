@@ -27,19 +27,22 @@ def main() -> None:
     parser.add_argument("tags", nargs="+")
     parser.add_argument("--runs", default="runs/lro")
     parser.add_argument("--out", default="runs/lro/learning_curve.png")
+    parser.add_argument("--names", nargs="*", help="legend label per tag, in order")
     args = parser.parse_args()
 
     fig, axes = plt.subplots(1, len(PANELS), figsize=(15, 4.2))
-    for tag in args.tags:
+    names = args.names or args.tags
+    for tag, name in zip(args.tags, names):
         log = json.loads((Path(args.runs) / tag / "results.json").read_text())
         labels = [r["labels_total"] for r in log["rounds"]]
-        llm = "no LLM" if log["config"].get("no_llm") else log["config"].get("model", "LLM")
         for ax, (metric, title) in zip(axes, PANELS):
             ax.plot(labels, [r["validation"][metric] for r in log["rounds"]],
-                    marker="o", markersize=3, label=f"{tag} ({llm})")
+                    marker="o", markersize=3, label=name)
             ax.set_title(title, fontsize=10)
             ax.set_xlabel("Analyst labels given (30 per quarter)")
             ax.grid(alpha=0.3)
+            if metric != "needs_review":
+                ax.set_ylim(0, 1)  # a zoomed axis would dramatise small changes
     axes[0].legend(fontsize=8)
     fig.suptitle("Logan River, scored on 2018 (validation) after each quarter of learning", fontsize=11)
     fig.tight_layout()

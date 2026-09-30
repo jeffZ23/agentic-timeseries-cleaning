@@ -47,7 +47,7 @@ does not read the benchmark's answer key.
 - [x] **Visualization** — tool + diagnostic figures
 - [x] **Human-in-the-loop review** — web page, CLI, and oracle behind one protocol
 - [x] **Three-tier memory** — expert judgement reaches detection, not just filtering
-- [x] **Unit tests for the tool layer** — 18 golden-set tests, `pytest tests/`
+- [x] **Unit tests for the tool layer** — 36 golden-set tests, `pytest tests/`
 - [ ] **Multi-seed / variance reporting** — all numbers are currently single-seed
 - [ ] **Heterogeneous-corruption experiment** — designed, not yet run
 - [ ] **Real-data adapter** — synthetic only so far
@@ -370,6 +370,73 @@ correction on realistic data. The memory calibration tier lowers the floor
 per-series as experts confirm drift on specific sensors, which is how recall
 grows without paying for it globally.
 
+## Real-data development cycle (Logan River)
+
+The goal for an agency is to automate what technicians do by hand: deleting and
+correcting bad sensor readings. The Logan River Observatory (Utah State
+University) publishes, for every 15-minute reading at six river sites, the raw
+value, the technician's corrected value and their qualifier code (Jones, Jones
+& Horsburgh 2022, doi:10.4211/hs.a6ea89ae20354e39b3c9f1228997e27a). That is a
+real answer key. Following pyhydroqc, a reading is anomalous when the
+technician attached a qualifier; an hour is anomalous when most of its readings
+are.
+
+Splits are by time and site, never random: **learn** 2014-2017 (five sites),
+**validation** 2018, **test** 2019 plus every year of Blacksmith Fork, a site
+never seen while learning. The test data was used once, after every choice had
+been made on validation.
+
+Each quarter of the learning years: scan with everything learned so far -> the
+30 readings whose answers teach most go to an analyst, simulated from the
+technician's record -> verdicts and their evidence go to the ledger -> an LLM
+(Claude Opus 5.5) distils rules -> the product is scored on 2018.
+
+```bash
+python src/lro_fetch.py && python src/lro_load.py          # data + answer key
+python src/experiment_lro.py --tag nollm --no-llm            # learning, no API
+python src/experiment_lro.py --tag opus --model claude-opus-5-5
+python src/experiment_lro.py --tag opus --test-existing      # once, at the end
+python src/plot_lro.py nollm opus                            # learning curves
+```
+
+**Test results** (hour level; "needs review" = flagged readings still left for a person):
+
+| Test set | Configuration | Precision | Recall | F1 | False alarms | Needs review |
+|---|---|---|---|---|---|---|
+| 2019, same sites | no memory | 0.49 | 0.39 | 0.43 | 3,871 | 6,275 |
+| | learned, no LLM | 0.73 | 0.36 | 0.48 | 1,288 | 3,948 |
+| | learned + LLM rules | **0.77** | 0.36 | **0.49** | **1,019** | **3,877** |
+| Blacksmith Fork, unseen | no memory | 0.22 | 0.11 | 0.15 | 1,853 | 1,801 |
+| | learned, no LLM | 0.43 | 0.07 | 0.12 | 445 | 517 |
+| | learned + LLM rules | **0.45** | 0.07 | 0.12 | **405** | **498** |
+
+What the cycle showed:
+
+- **Learning mostly buys precision and analyst time.** 443 answers cut false
+  alarms by 74% on 2019 and 78% at the unseen site, and the review queue by
+  38% and 72%, at the cost of 8% (2019) and 38% (new site) of caught faults.
+  LLM rules add a little on top of the statistical learning.
+- **Recall is capped by the detectors, not the learning.** The checks ever
+  flag only 10% (2018) to 39% (2019) of technician-marked hours. Most
+  technician fixes are small offset corrections, ice periods and deleted
+  malfunction stretches that are not visible in the readings -- they come
+  from field calibration visits. Catching them needs those visit records, or
+  pyhydroqc-style detection of the jump a sensor makes when it is serviced.
+- **Value corrections should stay off on rivers.** Correcting a gauge against
+  its neighbours moved values *away* from the technician's (35% of 2018
+  readings touched, at chance accuracy), so drift correction is now gated on
+  measured peer agreement; even gated, corrections were slightly worse than
+  leaving the raw values.
+- **Guards the cycle added.** Point-by-point propagation used to cap every
+  shift and barely changed a decision in 463 labels; it is now a
+  kernel-weighted vote. An LLM rule loosened a threshold calibration had
+  tightened and added 382 flags, 375 of them false; distilled rules may now only move a detector in the
+  direction of their evidence, and only for a whole series.
+
+API use: 42 distillation calls across three runs (about 360k input and 140k
+output tokens); the third run stopped after 10 of 16 rounds when the account
+ran out of credit, so it was not eligible for selection.
+
 ## Testing
 
 ```bash
@@ -380,7 +447,7 @@ python -m pytest tests/
 |---|---|
 | **Data generator** | `src/verify.py` -- 15 assertions on signal physics and defect coverage |
 | **Tool layer** | `tests/test_outliers.py`, `tests/test_cleaning_tools.py` -- golden fixtures where the right answer is known by construction: one spike + one corroborated episode (spike flagged, episode spared), a step on one sensor (corrected, peers untouched), sentinels, jitter/duplicates/gaps, imputation by gap length |
-| **Memory** | `tests/test_memory.py` -- exact recall, reviewer conflict surfaced not averaged, calibration waits for evidence then moves bounded, a single voice can never earn `high` |
+| **Memory** | `tests/test_memory.py` -- exact recall, reviewer conflict surfaced not averaged, calibration waits for evidence then moves bounded, a single voice can never earn `high`, a model-written rule cannot loosen what calibration tightened |
 | **Agent loop** | verified live end to end; not unit-tested (LLM) |
 
 Every fixture is deterministic and none calls a model. The step-correction test
@@ -473,7 +540,7 @@ src/evaluate.py   scores every method against ground truth
 src/compare_usgs.py  compares our flags with USGS qualifiers on real data (no ground truth)
 src/hydro_fetch.py   downloads USGS gauge data; dated snapshots keep provisional values
 src/lro_fetch.py     downloads Logan River Observatory raw + technician-corrected data
-tests/            18 golden-set tests (pytest)
+tests/            36 golden-set tests (pytest)
 run_demo.sh       one-command end-to-end demo
 docs/experiments/ experiment designs
 data/             generated artifacts (regenerate; not for version control)
