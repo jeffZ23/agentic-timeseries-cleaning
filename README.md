@@ -79,6 +79,7 @@ not just review:
 
 ```bash
 python src/hydro_fetch.py --out data_hydro    # real USGS gauge data
+python src/lro_fetch.py --out data_lro        # raw + technician-corrected sensor data (ground truth)
 python src/app.py --data data_hydro           # then open http://127.0.0.1:8000
 python src/compare_usgs.py --data data_hydro  # our flags vs USGS's own quality codes
 ```
@@ -470,6 +471,8 @@ src/review/       anomaly events, triage, reviewers (web/CLI/oracle), knowledge,
 src/pipeline.py   fixed expert-order baseline over the same tools
 src/evaluate.py   scores every method against ground truth
 src/compare_usgs.py  compares our flags with USGS qualifiers on real data (no ground truth)
+src/hydro_fetch.py   downloads USGS gauge data; dated snapshots keep provisional values
+src/lro_fetch.py     downloads Logan River Observatory raw + technician-corrected data
 tests/            18 golden-set tests (pytest)
 run_demo.sh       one-command end-to-end demo
 docs/experiments/ experiment designs

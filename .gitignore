@@ -30,11 +30,10 @@ knowledge_demo/
 *.sqlite
 knowledge_final/
 
-# Real + hydrology data (regenerate: python src/hydro_fetch.py)
+# Real data. data_hydro and data_lro can be re-downloaded (src/hydro_fetch.py,
+# src/lro_fetch.py). A USGS snapshot cannot: once USGS approves the period, the
+# provisional values are gone -- back snapshots up separately.
 data_hydro/
-knowledge_demo/
-figures_golden/
-
-data_hydro/
+data_hydro_snapshot*/
+data_lro/
 knowledge_hydro/
-knowledge_demo/

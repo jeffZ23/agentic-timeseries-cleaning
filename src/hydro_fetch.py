@@ -4,22 +4,24 @@ Pulls instantaneous values from the USGS National Water Information System for
 a network of gauges on one river, resamples to an hourly grid, and writes the
 project's long format so every existing tool runs on it unchanged.
 
-This is real operational data from a government monitoring agency, which is the
-point: it arrives with the defects the project exists to handle -- sentinel
-values of -999999, multi-day station outages, ice-affected readings, sensor
-fouling -- none of them injected by us.
-
-There is no ground truth for real data, so it cannot be scored. Use it to
-demonstrate the workflow and to calibrate the synthetic hydrology generator,
-which does carry ground truth.
+USGS publishes only the current version of each value. Older periods are
+*approved*: USGS staff have already corrected drift and deleted bad readings,
+so they show what a finished record looks like and measure false alarms. Recent
+periods are still *provisional* (qualifier P) and close to what the sensor
+sent. A dated snapshot of provisional data, compared with the same period after
+USGS approves it, shows exactly what USGS deleted and corrected -- the ground
+truth this project needs. So every 15-minute value is saved as published,
+with its qualifier codes, alongside the hourly panel the tools use.
 
 Usage:
     python src/hydro_fetch.py --out data_hydro --start 2024-01-01 --end 2024-12-31
+    python src/hydro_fetch.py --out data_hydro_snapshot_2026-09-30 --start 2026-04-01 --end 2026-09-30
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import json
 import time
 import urllib.error
@@ -104,7 +106,7 @@ def fetch_site(
             block["variable"] = name
             frames.append(block[["timestamp", "variable", "value"]])
 
-            quals = block[["timestamp", "variable"]].copy()
+            quals = block[["timestamp", "variable", "value"]].copy()
             quals["qualifiers"] = [
                 ",".join(q) if isinstance(q, list) else "" for q in block["qualifiers"]
             ]
@@ -187,7 +189,13 @@ def main() -> None:
     panel = panel[["timestamp", "sensor_id", "site_type", "variable", "value"]]
     panel = panel.sort_values(["sensor_id", "variable", "timestamp"]).reset_index(drop=True)
     panel.to_csv(out_dir / "dirty.csv", index=False)
-    pd.concat(all_quals, ignore_index=True).to_csv(out_dir / "usgs_qualifiers.csv", index=False)
+    quals = pd.concat(all_quals, ignore_index=True)
+    quals.to_csv(out_dir / "usgs_qualifiers.csv", index=False)
+    codes = quals["qualifiers"].str.split(",")
+    approval_share = {
+        "approved": round(float(codes.map(lambda c: "A" in c).mean()), 4),
+        "provisional": round(float(codes.map(lambda c: "P" in c).mean()), 4),
+    }
 
     meta = {
         "source": "USGS NWIS instantaneous values",
@@ -198,10 +206,14 @@ def main() -> None:
         "n_sensors": int(panel["sensor_id"].nunique()),
         "variables": sorted(panel["variable"].unique()),
         "sites": site_meta,
+        "fetched_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        "usgs_status_share": approval_share,
         "ground_truth": False,
-        "note": "Real observations; no injected defects and no defect log. "
-                "Use for demonstration and for calibrating the synthetic "
-                "hydrology generator, not for scored evaluation.",
+        "note": "Real observations; no defect log. usgs_qualifiers.csv holds every "
+                "15-minute value as published on fetched_at, with its USGS "
+                "qualifier codes (A approved, P provisional, e estimated, Eqp "
+                "equipment malfunction). Re-fetch after USGS approval and compare "
+                "to recover USGS's deletions and corrections.",
     }
     (out_dir / "metadata.json").write_text(json.dumps(meta, indent=2, default=str))
 
