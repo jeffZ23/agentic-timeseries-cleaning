@@ -80,6 +80,7 @@ not just review:
 ```bash
 python src/hydro_fetch.py --out data_hydro    # real USGS gauge data
 python src/app.py --data data_hydro           # then open http://127.0.0.1:8000
+python src/compare_usgs.py --data data_hydro  # our flags vs USGS's own quality codes
 ```
 
 Four numbered steps, in plain language for an analyst who is not a programmer:
@@ -468,6 +469,7 @@ src/hitl.py       human-in-the-loop loop: remember -> scan -> recall -> triage -
 src/review/       anomaly events, triage, reviewers (web/CLI/oracle), knowledge, memory, distillation
 src/pipeline.py   fixed expert-order baseline over the same tools
 src/evaluate.py   scores every method against ground truth
+src/compare_usgs.py  compares our flags with USGS qualifiers on real data (no ground truth)
 tests/            18 golden-set tests (pytest)
 run_demo.sh       one-command end-to-end demo
 docs/experiments/ experiment designs
