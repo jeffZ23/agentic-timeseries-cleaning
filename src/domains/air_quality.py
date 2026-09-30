@@ -63,4 +63,3 @@ CONSISTENCY_RULES = (
 # for the channels carrying the signal of interest.
 PRIMARY_VARS = POLLUTANTS
 ANCILLARY = METEOROLOGY
-CONSISTENCY_RULES = ()

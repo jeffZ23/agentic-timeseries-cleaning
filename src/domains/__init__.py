@@ -9,6 +9,6 @@ without touching a detector.
 
 from __future__ import annotations
 
-from domains import air_quality, hydrology
+from domains import air_quality, hydrology, lro
 
-REGISTRY = {"air_quality": air_quality, "hydrology": hydrology}
+REGISTRY = {"air_quality": air_quality, "hydrology": hydrology, "lro": lro}

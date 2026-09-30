@@ -16,29 +16,18 @@ from pathlib import Path
 
 import pandas as pd
 
-import tools as T
 from review.knowledge import KnowledgeBase
 from review.memory import MemoryStore
 from review.points import (
     AnomalyPoint,
     SeriesAdjustment,
-    extract_adjustments,
-    extract_points,
     propagate_labels,
     select_active_batch,
     summarize_points,
 )
 from tools.session import ORIGINAL_VALUE, CleaningSession
 
-# The detection stages, in the order they must run. Named for a reader who is
-# not a programmer: these strings appear verbatim in the interface.
-STAGES = [
-    ("standardize_timeline", "Put readings on a regular hourly timeline"),
-    ("validate_ranges", "Check readings against physically possible limits"),
-    ("detect_flatlines", "Find sensors stuck repeating the same value"),
-    ("detect_outliers", "Find sudden spikes that neighbours do not share"),
-    ("correct_drift", "Check each gauge against its neighbours for drift"),
-]
+from review.loop import STAGES, scan  # noqa: E402  (shared with the experiments)
 
 
 @dataclass
@@ -97,37 +86,16 @@ class AppState:
             self.session = CleaningSession.from_csv(str(dirty))
             self.raw = self.session.frame.copy()
 
-            # Memory shapes detection itself: thresholds already adjusted by
-            # past expert verdicts are applied before anything is flagged.
-            defaults = {
-                "spike": {"n_sigma": 5.0, "window": 25},
-                "flatline": {"min_run": 6},
-                "drift": {"min_offset": 2.0},
-            }
-            policy = self.memory.build_policy(defaults, rules=self.knowledge.items)
-            self.session.policy = policy
-
-            for name, human in STAGES:
-                self.message = human
-                fn = getattr(T, name)
-                summary = fn(self.session)
-                self.stage_log.append(
-                    {
-                        "stage": name,
-                        "label": human,
-                        "summary": {
-                            k: v for k, v in summary.items() if k not in ("step", "tool")
-                        },
-                    }
-                )
-
-            self.message = "Collecting findings"
-            self.points = extract_points(self.session)
-            self.adjustments = extract_adjustments(self.session)
-
-            # Anything already decided is settled without asking again.
-            self.message = "Recalling previous decisions"
-            self._apply_memory()
+            # Memory shapes detection itself -- thresholds adjusted by past
+            # verdicts, parameters pinned by rules -- then settles and re-scores
+            # the findings. The same pass the experiments measure (review/loop.py).
+            result = scan(
+                self.session, self.memory, self.knowledge,
+                on_stage=lambda human: setattr(self, "message", human),
+                stage_log=self.stage_log,
+            )
+            self.points = result["points"]
+            self.adjustments = result["adjustments"]
 
             self.queue = select_active_batch(self.points, budget=30)
             self.status = "ready"
@@ -136,26 +104,6 @@ class AppState:
             self.status = "error"
             self.error = f"{type(exc).__name__}: {exc}"
             self.message = "Run failed"
-
-    def _apply_memory(self) -> int:
-        """Settle points the ledger already answers, and apply known rules."""
-        settled = 0
-        if self.memory is None:
-            return 0
-        for p in self.points:
-            r = self.memory.recall(p.id)
-            if r.verdict is None or r.conflict:
-                continue
-            p.label = "anomaly" if r.verdict == "confirmed" else "normal"
-            p.label_reason = r.reason
-            p.labeled_by = r.reviewer
-            p.labeled_at = r.decided_at
-            # Keep the distinction: an answer extended across a stretch settles
-            # the reading, but must not later act as an independent anchor for
-            # label propagation, or one click would outvote many.
-            p.label_source = "stretch" if r.source == "stretch" else "ledger"
-            settled += 1
-        return settled
 
     # -- stretches ------------------------------------------------------------
 
@@ -225,7 +173,10 @@ class AppState:
 
         # Each label immediately re-scores similar unlabelled points, so the
         # next question the analyst is asked is better than the last.
-        prop = propagate_labels(self.points)
+        prop = propagate_labels(
+            self.points,
+            examples=self.memory.labeled_examples() if self.memory is not None else None,
+        )
         self.queue = [p for p in self.queue if not p.is_labeled]
         if len(self.queue) < 8:
             seen = {p.id for p in self.queue}

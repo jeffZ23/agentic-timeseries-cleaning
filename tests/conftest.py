@@ -8,6 +8,7 @@ should and should not touch. Nothing here calls a model.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -15,6 +16,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
+# These golden sets are air-quality panels (pm25, sentinel -999); pin the
+# domain so they do not silently run against the hydrology defaults.
+os.environ.setdefault("ENVCLEAN_DOMAIN", "air_quality")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tools.session import CleaningSession  # noqa: E402

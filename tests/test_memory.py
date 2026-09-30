@@ -324,3 +324,30 @@ def test_an_expert_rule_pin_beats_the_statistic(tmp_path):
     pol = mem.build_policy({"spike": {"n_sigma": 5.0}}, rules=kb.load().items)
     assert pol.params("spike", "S0", "pm25", {"n_sigma": 5.0})["n_sigma"] == 7.5
     assert pol.params("spike", "S7", "pm25", {"n_sigma": 5.0})["n_sigma"] == 4.0
+
+
+# --- rules a model wrote are held to the direction of their evidence ---------
+
+def _distilled(action, scope, params):
+    return make_item(kind="rule", statement="s", scope=scope, action=action, rationale="",
+                     author="technician", session_id="s1", detector_params=params,
+                     origin="distilled")
+
+
+def test_distilled_suppress_rule_cannot_loosen_what_calibration_tightened(tmp_path):
+    mem = MemoryStore(tmp_path / "m.sqlite")
+    for i in range(6):   # calibration: flatline on S1/ph rejected -> min_run 6 -> 12
+        mem.record(_decided(_event(eid=f"f{i}", sensor="S1", variable="ph", detector="flatline"),
+                            "rejected", "jeff"), f"s{i}", "human")
+    rule = _distilled("suppress", {"detector": "flatline", "sensor_id": "S1", "variable": "ph"},
+                      {"min_run": 8})
+    pol = mem.build_policy({"flatline": {"min_run": 6}}, rules=[rule])
+    assert pol.params("flatline", "S1", "ph", {"min_run": 6})["min_run"] == 12
+
+
+def test_distilled_rule_params_need_a_whole_series_scope(tmp_path):
+    mem = MemoryStore(tmp_path / "m.sqlite")
+    rule = _distilled("suppress", {"detector": "flatline", "sensor_id": "S1", "variable": "ph",
+                                   "value_min": 8.2, "value_max": 8.4}, {"min_run": 20})
+    pol = mem.build_policy({"flatline": {"min_run": 6}}, rules=[rule])
+    assert pol.params("flatline", "S1", "ph", {"min_run": 6})["min_run"] == 6

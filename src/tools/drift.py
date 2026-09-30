@@ -16,6 +16,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from review.peers import peer_agreement
 from tools.session import CleaningSession, timed
 
 
@@ -28,6 +29,7 @@ def correct_drift(
     trend_snr: float = 4.0,
     step_agree_window: int = 24 * 30,
     practical_floor: float = 1.25,
+    require_informative_peers: bool = True,
 ) -> dict:
     """Estimate and remove per-sensor drift relative to the network reference.
 
@@ -48,6 +50,9 @@ def correct_drift(
             as simultaneous. A level shift shared by a majority of the network
             inside this window is treated as a regional/seasonal change and is
             not corrected.
+        require_informative_peers: correct a series only where the other
+            stations measurably move with it (review/peers.py). Without that,
+            the network reference is not evidence of anything.
 
     Method, per (sensor, variable):
       1. Build a leave-one-out network reference = median of the *other*
@@ -69,6 +74,15 @@ def correct_drift(
     corrections: list[dict] = []
     n_series_adjusted = 0
     n_network_shifts_spared = 0
+    n_uninformative = 0
+    # Peers count if they move with this station at the day scale or, where a
+    # shared daily cycle dominates, hour to hour.
+    agreement: dict = {}
+    if require_informative_peers:
+        for horizon in (24, 1):
+            for key, a in peer_agreement(df, "value", horizon=horizon).items():
+                if a["informative"] or key not in agreement:
+                    agreement[key] = a
     values = df["value"].to_numpy(dtype=float)
 
     for variable, vblock in df.groupby("variable"):
@@ -110,6 +124,15 @@ def correct_drift(
         candidates: dict = {}
         resid_by_sensor: dict = {}
         for sensor in sensors:
+            # The reference is only evidence if the other stations normally move
+            # with this one. On the Illinois River and the Logan River most do
+            # not, and correcting against them changed 28% and 35% of readings
+            # that technicians had approved as they were.
+            if require_informative_peers and not agreement.get(
+                (sensor, variable), {}
+            ).get("informative", False):
+                n_uninformative += 1
+                continue
             # Memory may demand stronger evidence before touching this sensor.
             p = session.detector_params("drift", sensor, variable, min_offset=min_offset)
             series_min_offset = float(p["min_offset"])
@@ -293,6 +316,7 @@ def correct_drift(
         "series_corrected": len(corrections),
         "series_adjusted_by_memory": n_series_adjusted,
         "network_wide_shifts_spared": n_network_shifts_spared,
+        "series_skipped_uninformative_peers": n_uninformative,
         "min_offset": min_offset,
         "corrections": sorted(corrections, key=lambda c: -c["max_correction"]),
     }

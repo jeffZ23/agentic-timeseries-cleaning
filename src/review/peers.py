@@ -29,7 +29,9 @@ import pandas as pd
 INFORMATIVE = 0.4
 
 
-def peer_agreement(df: pd.DataFrame, col: str = "value") -> dict[tuple[str, str], dict]:
+def peer_agreement(
+    df: pd.DataFrame, col: str = "value", horizon: int = 24
+) -> dict[tuple[str, str], dict]:
     """Agreement between each station and the median of its peers, per variable.
 
     Measured on day-scale changes: readings smoothed over 24 hours, then the
@@ -38,6 +40,10 @@ def peer_agreement(df: pd.DataFrame, col: str = "value") -> dict[tuple[str, str]
     (datum, dilution, position), so neither says whether stations share a
     signal. Day-over-day change does.
 
+    `horizon` sets the timescale in hours: 24 compares day-scale changes, 1
+    compares hour-to-hour changes (which only carry a shared signal where a
+    common daily cycle dominates sensor noise, as for water temperature).
+
     Returns {(sensor, variable): {"agreement", "informative", "peers"}}.
     """
     out: dict[tuple[str, str], dict] = {}
@@ -45,14 +51,16 @@ def peer_agreement(df: pd.DataFrame, col: str = "value") -> dict[tuple[str, str]
         wide = block.pivot_table(
             index="timestamp", columns="sensor_id", values=col, aggfunc="median"
         ).sort_index()
-        smooth = wide.interpolate(limit=6).rolling(24, center=True, min_periods=12).mean()
+        smooth = wide.interpolate(limit=6)
+        if horizon > 1:
+            smooth = smooth.rolling(horizon, center=True, min_periods=max(1, horizon // 2)).mean()
         for sensor in wide.columns:
             peers = [c for c in wide.columns if c != sensor]
             if not peers:
                 out[(sensor, variable)] = {"agreement": None, "informative": False, "peers": []}
                 continue
-            a = smooth[sensor].diff(24)
-            b = smooth[peers].median(axis=1).diff(24)
+            a = smooth[sensor].diff(horizon)
+            b = smooth[peers].median(axis=1).diff(horizon)
             ok = a.notna() & b.notna()
             r = float(np.corrcoef(a[ok], b[ok])[0, 1]) if ok.sum() > 200 else None
             if r is not None and not np.isfinite(r):

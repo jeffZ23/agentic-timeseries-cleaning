@@ -36,4 +36,8 @@ knowledge_final/
 data_hydro/
 data_hydro_snapshot*/
 data_lro/
+data_lro_hourly/
 knowledge_hydro/
+
+# Experiment runs (regenerate: python src/experiment_lro.py)
+runs/

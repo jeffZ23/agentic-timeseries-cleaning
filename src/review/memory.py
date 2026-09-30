@@ -35,6 +35,7 @@ threshold moved.
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import sqlite3
 import threading
 from dataclasses import dataclass, field
@@ -101,6 +102,13 @@ _PARAM_BOUNDS = {
     ("drift", "min_offset"): (1.0, 12.0),
     ("noise_burst", "ratio"): (2.0, 6.0),
 }
+
+# Evidence stored with each point decision: the similarity features plus the
+# context a rule may condition on.
+_STORED_EVIDENCE = (
+    "robust_z_local", "robust_z_series", "network_residual_z", "pct_in_series",
+    "run_length", "peers_informative", "value", "month", "hour",
+)
 
 # Evidence needed before calibration acts on a series. Below this a rejection
 # rate is noise; above it, a pattern.
@@ -223,6 +231,11 @@ class MemoryStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = _LockedConnection(self.path)
         self._conn.executescript(_SCHEMA)
+        # Ledgers written before point features were stored lack the column.
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(decisions)")}
+        if "features" not in cols:
+            self._conn.execute("ALTER TABLE decisions ADD COLUMN features TEXT")
+            self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
@@ -258,19 +271,49 @@ class MemoryStore:
         """
         if point.label not in ("anomaly", "normal"):
             return
+        # The evidence travels with the verdict, so a later dataset can ask
+        # "what did people decide about readings that looked like this?" --
+        # the ids of new readings never match old ones, but their evidence can.
+        features = json.dumps({k: point.evidence.get(k) for k in _STORED_EVIDENCE})
         self._conn.execute(
             """INSERT INTO decisions
                (event_id, session_id, reviewer, verdict, reason, detector,
                 sensor_id, variable, start_ts, end_ts, n_points, confidence,
-                source, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                source, created_at, features)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (point.id, session_id, point.labeled_by or "unknown",
              "confirmed" if point.label == "anomaly" else "rejected",
              point.label_reason, point.detector, point.sensor_id, point.variable,
              point.timestamp, point.timestamp, 1, point.confidence, source,
-             _dt.datetime.now().isoformat(timespec="seconds")),
+             _dt.datetime.now().isoformat(timespec="seconds"), features),
         )
         self._conn.commit()
+
+    def labeled_examples(self) -> list[dict]:
+        """Every primary point decision that carries its evidence.
+
+        One verdict per reading: if people disagreed about a reading it is left
+        out, for the same reason recall refuses to auto-apply a conflict.
+        """
+        rows = self._conn.execute(
+            """SELECT event_id, verdict, detector, sensor_id, variable, start_ts,
+                      reviewer, features
+               FROM decisions
+               WHERE n_points = 1 AND features IS NOT NULL AND source IN (?, ?)""",
+            PRIMARY_SOURCES,
+        )
+        by_id: dict[str, dict] = {}
+        conflicted: set[str] = set()
+        for event_id, verdict, detector, sensor, variable, ts, reviewer, features in rows:
+            prior = by_id.get(event_id)
+            if prior and prior["verdict"] != verdict:
+                conflicted.add(event_id)
+            by_id[event_id] = {
+                "id": event_id, "verdict": verdict, "detector": detector,
+                "sensor_id": sensor, "variable": variable, "timestamp": ts,
+                "reviewer": reviewer, "evidence": json.loads(features),
+            }
+        return [v for k, v in by_id.items() if k not in conflicted]
 
     def record_adjustment(self, adj, session_id: str, source: str) -> None:
         """Append one segment-level calibration decision."""
@@ -401,6 +444,31 @@ class MemoryStore:
             })
         return out
 
+    @staticmethod
+    def _guard_distilled(item, key, params: dict, policy: "DetectorPolicy", defaults: dict) -> dict:
+        """Parameters a model-written rule may set, given what calibration already did.
+
+        Two failures seen on the Logan River record. A rule scoped to pH values
+        of 8.2-8.4 pinned the stuck-sensor run length for the whole pH series,
+        far beyond its evidence; and because it pinned 8 hours after
+        calibration had already raised the threshold to 12, a rule learned
+        from false alarms made detection *looser* and added 382 false flags.
+
+          * parameters act on a whole series, so the rule's scope must be a
+            whole series (detector, sensor, variable) -- nothing narrower
+          * a rule learned from false alarms may only make detection stricter,
+            one learned from confirmed faults only more sensitive, and an
+            advisory one not at all (every parameter here is higher = stricter)
+        """
+        if set(item.scope) - {"detector", "sensor_id", "variable"}:
+            policy.notes.append(f"rule '{item.id}': parameters ignored, scope narrower than a series")
+            return {}
+        if item.action not in ("suppress", "confirm"):
+            return {}
+        current = policy.params(key[0], key[1], key[2], defaults.get(key[0], {}))
+        pick = max if item.action == "suppress" else min
+        return {k: (pick(v, current[k]) if k in current else v) for k, v in params.items()}
+
     def _calibration_levels(self) -> dict[tuple[str, str, str], dict]:
         """Confirmed/rejected counts at every level that has enough evidence.
 
@@ -516,6 +584,10 @@ class MemoryStore:
             if not params or not scope.get("detector"):
                 continue
             key = (scope["detector"], scope.get("sensor_id", "*"), scope.get("variable", "*"))
+            if getattr(item, "origin", "") == "distilled":
+                params = self._guard_distilled(item, key, params, policy, defaults)
+                if not params:
+                    continue
             policy.overrides.setdefault(key, {}).update(params)
             policy.notes.append(
                 f"rule '{item.id}' pins {params} for {key[0]} on {key[1]}/{key[2]}"

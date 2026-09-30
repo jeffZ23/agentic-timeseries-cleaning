@@ -64,6 +64,11 @@ class KnowledgeItem:
     # {"n_sigma": 7.0}. Consumed by memory.DetectorPolicy so a rule can change
     # what gets *flagged*, not only what gets filtered afterwards.
     detector_params: dict = field(default_factory=dict)
+    # "distilled" when a model wrote the item from verdicts; empty when a person
+    # wrote it. A person's explicit rule may deliberately override calibration
+    # in either direction; a distilled one is held to the direction of its
+    # evidence (see MemoryStore.build_policy).
+    origin: str = ""
 
     def matches(self, event: AnomalyEvent) -> bool:
         """Does this item apply to the given event?
@@ -98,6 +103,48 @@ class KnowledgeItem:
                 return False
         return True
 
+    def matches_point(self, point) -> bool:
+        """Does this item apply to one flagged reading (an `AnomalyPoint`)?
+
+        The same explicit matching as for events, plus conditions a reading
+        makes possible: its value (`value_min`, `value_max`) and the length of
+        the stretch it belongs to (`min_run_length`, `max_run_length`). That is
+        what lets a lesson like "water at 0 C in winter is ice, not a stuck
+        sensor" be written down exactly, where a threshold could not express it.
+        """
+        s = self.scope
+        if not s or "network_elevated_min" in s:
+            return False
+        if "sensor_id" in s and s["sensor_id"] != point.sensor_id:
+            return False
+        if "variable" in s and s["variable"] != point.variable:
+            return False
+        if "detector" in s and s["detector"] != point.detector:
+            return False
+        ev = point.evidence or {}
+        if "months" in s:
+            month = ev.get("month")
+            if month is None:
+                try:
+                    month = int(str(point.timestamp)[5:7])
+                except ValueError:
+                    return False
+            if int(month) not in [int(m) for m in s["months"]]:
+                return False
+        value = point.value
+        if "value_min" in s and (value is None or value < float(s["value_min"])):
+            return False
+        if "value_max" in s and (value is None or value > float(s["value_max"])):
+            return False
+        run = int(ev.get("run_length", point.run_length) or 1)
+        if "min_run_length" in s and run < int(s["min_run_length"]):
+            return False
+        if "min_points" in s and run < int(s["min_points"]):
+            return False
+        if "max_run_length" in s and run > int(s["max_run_length"]):
+            return False
+        return True
+
     def to_markdown(self) -> str:
         front = {
             "id": self.id,
@@ -113,6 +160,8 @@ class KnowledgeItem:
         }
         if self.detector_params:
             front["detector_params"] = self.detector_params
+        if self.origin:
+            front["origin"] = self.origin
         fm = yaml.safe_dump(front, sort_keys=False).strip()
         return f"---\n{fm}\n---\n\n{self.statement}\n\n{self.rationale}\n"
 
@@ -181,6 +230,7 @@ class KnowledgeBase:
                     n_supporting=int(meta.get("n_supporting", 1)),
                     reviewers=list(meta.get("reviewers") or ([meta["author"]] if meta.get("author") else [])),
                     detector_params=dict(meta.get("detector_params") or {}),
+                    origin=meta.get("origin", ""),
                 )
             )
         return self
@@ -274,6 +324,49 @@ class KnowledgeBase:
 
         return {"n_auto_resolved": len(applied), "applied": applied}
 
+    # How far a rule that has not yet earned `high` may move a reading's
+    # confidence. Enough to change the decision on a borderline reading, never
+    # enough to overrule strong evidence on its own.
+    RULE_SHIFT = 0.25
+
+    def apply_to_points(self, points) -> dict:
+        """Apply acting rules to flagged readings, most specific rule first.
+
+        A `high` rule settles the reading outright, as for events. A rule still
+        at `medium` only nudges confidence: it has not yet been upheld by
+        enough independent people to act alone, but it is still evidence.
+        """
+        from review.points import classify  # local: points does not import knowledge
+
+        acting = [i for i in self.items if i.action in ("suppress", "confirm")]
+        if not acting:
+            return {"n_settled": 0, "n_shifted": 0}
+        # Most specific first, then best supported, so the outcome for any
+        # reading can be predicted by reading the rules.
+        acting.sort(key=lambda i: (-len(i.scope), -i.n_supporting, i.id))
+        now = _dt.datetime.now().isoformat(timespec="seconds")
+        settled = shifted = 0
+        for p in points:
+            if p.is_labeled:
+                continue
+            item = next((i for i in acting if i.matches_point(p)), None)
+            if item is None:
+                continue
+            if item.confidence == "high":
+                p.label = "normal" if item.action == "suppress" else "anomaly"
+                p.label_reason = f"[rule] {item.statement}"
+                p.labeled_by = f"knowledge:{item.id}"
+                p.labeled_at = now
+                p.label_source = "rule"
+                settled += 1
+            else:
+                step = -self.RULE_SHIFT if item.action == "suppress" else self.RULE_SHIFT
+                p.confidence = float(min(0.99, max(0.02, (p.confidence or 0.5) + step)))
+                p.verdict = classify(p.confidence)
+                p.evidence["rule"] = item.id
+                shifted += 1
+        return {"n_settled": settled, "n_shifted": shifted}
+
     def advisory_context(self, max_items: int = 20) -> str:
         """Render knowledge as prompt context for the triage model."""
         if not self.items:
@@ -316,6 +409,7 @@ def make_item(
     session_id: str,
     confidence: str = "medium",
     detector_params: dict | None = None,
+    origin: str = "",
 ) -> KnowledgeItem:
     """Construct a knowledge item with provenance filled in."""
     return KnowledgeItem(
@@ -332,4 +426,5 @@ def make_item(
         n_supporting=1,
         reviewers=[author] if author else [],
         detector_params=dict(detector_params or {}),
+        origin=origin,
     )

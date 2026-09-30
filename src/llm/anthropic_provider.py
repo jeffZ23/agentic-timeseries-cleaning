@@ -104,4 +104,11 @@ class AnthropicProvider(LLMProvider):
             system=system,
             messages=[{"role": "user", "content": user_message}],
         )
+        # Running totals, so an experiment can report what it cost.
+        totals = self.__dict__.setdefault(
+            "usage_totals", {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+        )
+        totals["calls"] += 1
+        totals["input_tokens"] += resp.usage.input_tokens
+        totals["output_tokens"] += resp.usage.output_tokens
         return "".join(b.text for b in resp.content if b.type == "text")
