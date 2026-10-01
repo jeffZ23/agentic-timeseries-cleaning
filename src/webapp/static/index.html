@@ -10,6 +10,7 @@
 <header>
   <span class="brand">Gauge data review</span>
   <span class="dataset-chip" id="dataset-chip">loading…</span>
+  <span class="version-chip" id="version-chip" title="Which version of the system is running"></span>
   <div class="spacer"></div>
   <nav class="steps" id="steps" aria-label="Workflow">
     <button data-view="overview"    aria-current="true"><span class="num">1</span>The data</button>
@@ -103,9 +104,26 @@
       <div class="tiles" id="mem-tiles" style="margin-top:12px"></div>
     </div>
     <div class="panel">
-      <h2>Adjustments made from past decisions</h2>
-      <p class="muted small">Changes to how sensitive the checks are, and why.</p>
-      <div id="mem-policy"></div>
+      <h2>How this version learns</h2>
+      <p class="muted small" id="mem-version"></p>
+      <div class="learn-grid">
+        <div class="learn-box">
+          <h3><span class="num">1</span> Check sensitivity</h3>
+          <p class="muted small">When people mostly turn down one check's flags,
+             that check becomes stricter where it happened.</p>
+          <div id="mem-policy"></div>
+        </div>
+        <div class="learn-box">
+          <h3><span class="num">2</span> Similar past answers</h3>
+          <p class="muted small">Each new flag is compared with flags people have
+             already answered, and leans the way the most similar ones went.</p>
+          <div id="mem-examples"></div>
+        </div>
+        <div class="learn-box" id="mem-llm-box">
+          <h3><span class="num">3</span> Rules written by Claude</h3>
+          <div id="mem-llm"></div>
+        </div>
+      </div>
     </div>
     <div class="panel">
       <h2>Decisions by station and check</h2>
@@ -117,7 +135,10 @@
       </table></div>
     </div>
     <div class="panel">
-      <h2>Written rules</h2>
+      <h2>Rules</h2>
+      <p class="muted small">Each rule says which flags it covers and what to do with
+         them. Until at least two people have upheld a rule in three or more
+         sessions, it only leans a decision; it never makes one alone.</p>
       <div id="mem-rules"></div>
     </div>
   </section>

@@ -166,6 +166,8 @@ class DetectorPolicy:
 
     overrides: dict[tuple[str, str, str], dict] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    # The same changes as structured records, for an interface to explain.
+    changes: list[dict] = field(default_factory=list)
 
     def _matching_keys(self, detector: str, sensor_id: str, variable: str):
         # Broadest first, so the most specific override is applied last and wins.
@@ -574,6 +576,12 @@ class MemoryStore:
             what = ", ".join(f"{k} {base[k]} -> {v}" for k, v in adj.items())
             where = _describe_level(key)
             n = counts["confirmed"] + counts["rejected"]
+            for k, v in adj.items():
+                policy.changes.append({
+                    "source": "calibration", "detector": detector, "sensor_id": key[1],
+                    "variable": key[2], "param": k, "before": base[k], "after": v,
+                    "rejected": counts["rejected"], "n": n,
+                })
             policy.notes.append(
                 f"{detector} {where}: {what} "
                 f"(analysts rejected {counts['rejected']} of {n} findings)"
@@ -589,9 +597,16 @@ class MemoryStore:
                 params = self._guard_distilled(item, key, params, policy, defaults)
                 if not params:
                     continue
+            before = policy.params(key[0], key[1], key[2], defaults.get(key[0], {}))
             policy.overrides.setdefault(key, {}).update(params)
             policy.notes.append(
                 f"rule '{item.id}' pins {params} for {key[0]} on {key[1]}/{key[2]}"
             )
+            for k, v in params.items():
+                policy.changes.append({
+                    "source": "rule", "rule": item.statement, "detector": key[0],
+                    "sensor_id": key[1], "variable": key[2], "param": k,
+                    "before": before.get(k), "after": v,
+                })
 
         return policy

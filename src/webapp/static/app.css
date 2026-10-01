@@ -60,6 +60,12 @@ header {
   background: var(--accent-soft); color: var(--text-secondary);
   border: 1px solid var(--line);
 }
+.version-chip {
+  font-size: 12px; padding: 3px 9px; border-radius: 20px;
+  border: 1px solid var(--line-strong); color: var(--text-secondary);
+}
+.version-chip.llm { background: var(--good-soft); color: var(--text-primary); }
+.version-chip:empty { display: none; }
 .spacer { flex: 1; }
 
 /* Numbered workflow: the analyst always knows where they are and what is next */
@@ -189,3 +195,20 @@ svg.chart:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2p
 .tip-time { font-weight: 600; margin-bottom: 2px; }
 .tip-muted { color: var(--text-secondary); }
 .tip-flag { color: var(--critical); font-weight: 600; }
+
+/* ---------- what it learned: the three ways a version learns ---------- */
+.learn-grid { display: grid; gap: 12px; margin-top: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.learn-box { border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
+.learn-box h3 { display: flex; align-items: center; gap: 8px; color: var(--text-primary); }
+.learn-box h3 .num {
+  display: inline-grid; place-items: center; width: 20px; height: 20px;
+  border-radius: 50%; background: var(--line); font-size: 12px;
+}
+.learn-box.off { opacity: .75; }
+.learn-box ul { padding-left: 18px; margin: 6px 0 0; }
+.learn-box li { margin-bottom: 6px; }
+.big-number { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.origin { font-size: 11px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--line-strong);
+  color: var(--text-secondary); margin-right: 6px; white-space: nowrap; }
+.origin.model { background: var(--accent-soft); }

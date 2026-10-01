@@ -154,6 +154,28 @@ def build_split(src: Path, name: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     return readings[["timestamp", "sensor_id", "variable", "value"]], key
 
 
+def write_metadata(d: Path, name: str, readings: pd.DataFrame) -> None:
+    """What the interface's overview needs: which stations, in river order."""
+    import json
+
+    from domains.lro import LRO_SITES
+
+    present = set(readings["sensor_id"].unique())
+    meta = {
+        "source": "Logan River Observatory (Utah State University), via HydroShare",
+        "river": "Logan River, Utah",
+        "split": name,
+        "period": [str(readings["timestamp"].min())[:10], str(readings["timestamp"].max())[:10]],
+        "sites": [
+            {"site_no": s["site"], "name": s["name"], "site_type": s["position"], "order": i}
+            for i, s in enumerate(LRO_SITES) if s["site"] in present
+        ],
+        "ground_truth": True,
+        "note": "Answer key in truth.csv: the technician's qualifier codes and corrected values.",
+    }
+    (d / "metadata.json").write_text(json.dumps(meta, indent=2))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--src", default="data_lro")
@@ -167,6 +189,7 @@ def main() -> None:
         d.mkdir(parents=True, exist_ok=True)
         readings.to_csv(d / "dirty.csv", index=False)
         key.to_csv(d / "truth.csv", index=False)
+        write_metadata(d, name, readings)
         scored = key[key["label"].isin(["anomaly", "clean"])]
         print(f"{name:<16} {len(readings):>9,} hourly readings | "
               f"{readings['sensor_id'].nunique()} sites | "

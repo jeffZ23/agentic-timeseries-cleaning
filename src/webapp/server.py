@@ -97,7 +97,7 @@ def context_series(point) -> dict:
 
     info = (getattr(s, "peer_info", None) or {}).get((point.sensor_id, point.variable), {})
     peer_ids = info.get("peers", [])
-    names = {g["site_no"]: g["name"].replace("Illinois R at ", "") for g in _network()}
+    names = _station_names()
 
     return {
         "t": [str(x)[:16] for x in subject["timestamp"]],
@@ -115,12 +115,23 @@ def context_series(point) -> dict:
     }
 
 
-def _network() -> list[dict]:
-    try:
-        from domains.hydrology import ILLINOIS_RIVER_NETWORK
-        return list(ILLINOIS_RIVER_NETWORK)
-    except ImportError:
-        return []
+def _station_names() -> dict[str, str]:
+    """Display names for the active domain's stations, keyed by sensor id."""
+    import domain
+
+    for attr, key in (("ILLINOIS_RIVER_NETWORK", "site_no"), ("LRO_SITES", "site")):
+        sites = getattr(domain.ACTIVE, attr, None)
+        if sites:
+            return {s[key]: s["name"].replace("Illinois R at ", "") for s in sites}
+    return {}
+
+
+def _display_units() -> dict[str, str]:
+    """The active domain's units, written the way an analyst reads them."""
+    import domain
+
+    pretty = {"degC": "°C", "uS/cm": "µS/cm", "ft3/s": "ft³/s", "std": ""}
+    return {v: pretty.get(u, u) for v, u in domain.UNITS.items()}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -184,6 +195,9 @@ class Handler(BaseHTTPRequestHandler):
                     "n_adjustments": len(STATE.adjustments),
                     "reviewer": STATE.reviewer,
                     "dataset": str(STATE.data_dir),
+                    "version": STATE.version(),
+                    "writing_rules": STATE.writing_rules,
+                    "units": _display_units(),
                 })
 
             if u.path == "/api/overview":
@@ -233,6 +247,9 @@ class Handler(BaseHTTPRequestHandler):
                         body.get("id", ""), body.get("label", ""),
                         body.get("reason", ""), scope=scope))
 
+            if u.path == "/api/learn_rules":
+                return self._send(STATE.write_rules())
+
             if u.path == "/api/label_adjustment":
                 with STATE.lock:
                     return self._send(STATE.label_adjustment(
@@ -263,11 +280,12 @@ def overview() -> dict:
             "name": info.get("name", sensor),
             "position": info.get("site_type", block["site_type"].iloc[0] if "site_type" in block else ""),
             "river_km": info.get("river_km"),
+            "order": info.get("order"),
             "variables": sorted(block["variable"].unique()),
             "coverage": round(float(1 - block["value"].isna().mean()), 4),
             "n_rows": int(len(block)),
         })
-    gauges.sort(key=lambda g: (g["river_km"] if g["river_km"] is not None else 0))
+    gauges.sort(key=lambda g: g["order"] if g["order"] is not None else (g["river_km"] or 0))
 
     per_var = []
     for v, b in df.groupby("variable"):
@@ -299,6 +317,7 @@ def memory_view() -> dict:
         "id": i.id, "kind": i.kind, "statement": i.statement,
         "action": i.action, "confidence": i.confidence, "scope": i.scope,
         "author": i.author, "created": i.created, "n_supporting": i.n_supporting,
+        "origin": i.origin or "person", "detector_params": i.detector_params,
     } for i in (kb.items if kb else [])]
 
     calib = []
@@ -311,15 +330,23 @@ def memory_view() -> dict:
         })
     calib.sort(key=lambda r: -r["n"])
 
-    policy_notes = []
+    policy_notes, policy_changes = [], []
     if STATE.session is not None and getattr(STATE.session, "policy", None) is not None:
         policy_notes = STATE.session.policy.summary().get("notes", [])
+        policy_changes = list(getattr(STATE.session.policy, "changes", []))
 
+    fresh = sum(1 for p in STATE.points
+                if p.label_source == "human" and p.id not in STATE.distilled_ids)
     return {
         "stats": mem.stats() if mem else {},
+        "version": STATE.version(),
+        "n_examples": len(mem.labeled_examples()) if mem else 0,
+        "answers_not_yet_in_rules": fresh,
+        "writing_rules": STATE.writing_rules,
         "rules": rules,
         "calibration": calib[:40],
         "policy_notes": policy_notes,
+        "policy_changes": policy_changes,
         "labels_this_session": sum(1 for p in STATE.points if p.label_source == "human"),
     }
 

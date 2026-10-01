@@ -1,6 +1,7 @@
 """Entry point for the local review application.
 
-    python src/app.py --data data_hydro
+    python src/app.py --data data_hydro                 # learns without an LLM
+    python src/app.py --data data_hydro --llm sonnet    # + Claude writes rules
 """
 
 from __future__ import annotations
@@ -11,6 +12,9 @@ from pathlib import Path
 from webapp.server import serve
 from webapp.state import STATE
 
+# Sonnet matched Opus on the Logan River test at half the cost.
+MODELS = {"off": None, "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5"}
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -19,11 +23,20 @@ def main() -> None:
     ap.add_argument("--reviewer", default="analyst", help="name recorded against decisions")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument(
+        "--llm", choices=sorted(MODELS), default="off",
+        help="off: learn from answers only (no API use). sonnet/opus: Claude also "
+             "writes the answers up as rules (needs ANTHROPIC_API_KEY)",
+    )
     args = ap.parse_args()
 
     STATE.data_dir = Path(args.data)
     STATE.knowledge_dir = Path(args.knowledge)
     STATE.reviewer = args.reviewer
+    STATE.llm_model = MODELS[args.llm]
+    if STATE.llm_model:
+        from llm.registry import make_provider
+        STATE.provider = make_provider("anthropic", STATE.llm_model, max_tokens=4000)
     serve(args.host, args.port)
 
 

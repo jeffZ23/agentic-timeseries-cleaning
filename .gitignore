@@ -41,3 +41,6 @@ knowledge_hydro/
 
 # Experiment runs (regenerate: python src/experiment_lro.py)
 runs/
+knowledge_lro_nollm/
+knowledge_lro_llm/
+.claude/

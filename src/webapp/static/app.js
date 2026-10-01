@@ -23,7 +23,7 @@ const UNITS = {
 const LABEL = {
   discharge: 'River flow', gage_height: 'Water level', water_temp: 'Water temperature',
   turbidity: 'Turbidity (cloudiness)', dissolved_oxygen: 'Dissolved oxygen',
-  spec_conductance: 'Conductivity', ph: 'pH'
+  spec_conductance: 'Conductivity', ph: 'pH', stage: 'Water level'
 };
 // Plain-language names for each check. The interface never shows the internal
 // detector name to an analyst.
@@ -38,6 +38,18 @@ const CHECK = {
 };
 const niceVar = v => LABEL[v] || v;
 const unit = v => UNITS[v] || '';
+
+/* Units and the running version come from the server, so the same page works
+   for every river and both versions. */
+function applyStatus(s) {
+  if (s.units) Object.assign(UNITS, s.units);
+  const v = s.version;
+  if (v) {
+    const chip = $('#version-chip');
+    chip.textContent = v.label;
+    chip.classList.toggle('llm', !!v.llm);
+  }
+}
 
 /* ---------- navigation ---------- */
 let current = 'overview';
@@ -100,6 +112,7 @@ $('#btn-run').onclick = async () => {
 
 async function poll() {
   const s = await api('/api/status');
+  applyStatus(s);
   $('#run-status').textContent = s.message || s.status;
   $('#dataset-chip').textContent = s.dataset;
 
@@ -270,7 +283,7 @@ function card(p) {
     <div class="review-head">
       <span class="badge ${tone}">${toneLabel}</span>
       <span class="reading">${fmt(p.value, 2)} <span class="muted small">${u}</span></span>
-      <span class="muted small">${niceVar(p.variable)} · station ${p.sensor_id} · ${p.timestamp.slice(0, 16)}</span>
+      <span class="muted small">${niceVar(p.variable)} · ${(p.series && p.series.station_name) || 'station ' + p.sensor_id} · ${p.timestamp.slice(0, 16)}</span>
       <div class="spacer"></div>
       <span class="badge warning">${CHECK[p.detector] || p.detector}</span>
     </div>
@@ -528,19 +541,62 @@ function flash(msg) {
 }
 
 /* ---------- 4. memory ---------- */
+// How a learned threshold reads to an analyst.
+const PARAM = {
+  n_sigma:    v => `a jump must sit ${fmt(v)} typical spreads from normal`,
+  min_run:    v => `a stuck stretch must last ${fmt(v, 0)} hours`,
+  min_offset: v => `a drift must exceed ${fmt(v)} units`,
+  ratio:      v => `erratic readings must be ${fmt(v)}× noisier than usual`,
+};
+const ACTION = {confirm: 'treat as a fault', suppress: 'dismiss the flag', advisory: 'context only'};
+const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+
+function where(sensor, variable) {
+  const st = sensor === '*' ? 'all stations' : sensor;
+  return variable === '*' ? `${st}, all measurements` : `${niceVar(variable)}, ${st}`;
+}
+
+function scopeText(sc) {
+  const parts = [];
+  if (sc.detector) parts.push(CHECK[sc.detector] || sc.detector);
+  if (sc.variable) parts.push(niceVar(sc.variable));
+  if (sc.sensor_id) parts.push(sc.sensor_id);
+  if (sc.months) parts.push(sc.months.map(m => MONTHS[m - 1]).join(', '));
+  const u = unit(sc.variable || '');
+  if (sc.value_min !== undefined || sc.value_max !== undefined)
+    parts.push(`value ${sc.value_min ?? '…'} to ${sc.value_max ?? '…'} ${u}`.trim());
+  if (sc.min_run_length) parts.push(`lasting ${sc.min_run_length}+ h`);
+  if (sc.max_run_length) parts.push(`lasting up to ${sc.max_run_length} h`);
+  return parts.join(' · ');
+}
+
 async function loadMemory() {
   const m = await api('/api/memory');
   const st = m.stats || {};
+  const v = m.version || {};
   $('#mem-tiles').innerHTML = [
     tile('Decisions recorded', (st.n_decisions || 0).toLocaleString()),
     tile('People contributing', st.n_reviewers || 0),
     tile('Review sessions', st.n_sessions || 0),
-    tile('Written rules', (m.rules || []).length)
+    tile('Rules', (m.rules || []).length)
   ].join('');
 
-  $('#mem-policy').innerHTML = (m.policy_notes || []).length
-    ? '<ul class="small">' + m.policy_notes.map(n => `<li>${n}</li>`).join('') + '</ul>'
-    : '<p class="muted small">No adjustments yet. After a few decisions on the same station, the system tunes how sensitive that check is there.</p>';
+  $('#mem-version').textContent = v.llm
+    ? `This version uses all three ways of learning. Rule-writing calls ${v.name || v.model} through the API.`
+    : 'This version learns in ways 1 and 2 only: no LLM, no API cost, nothing leaves this machine.';
+
+  // Broadest and best-evidenced changes first; the rest one click away.
+  const ch = (m.policy_changes || []).slice().sort((a, b) => (b.n || 0) - (a.n || 0));
+  const change = c => `<li><strong>${CHECK[c.detector] || c.detector}</strong>
+        (${where(c.sensor_id, c.variable)}): ${(PARAM[c.param] || (x => c.param + ' ' + x))(c.after)},
+        was ${fmt(c.before)}. ${c.source === 'rule'
+          ? `Set by the rule “${c.rule}”.`
+          : `People turned down ${c.rejected} of ${c.n} such flags.`}</li>`;
+  $('#mem-policy').innerHTML = ch.length
+    ? '<ul class="small">' + ch.slice(0, 5).map(change).join('') + '</ul>' +
+      (ch.length > 5 ? `<details class="small"><summary>Show ${ch.length - 5} more</summary>
+        <ul>${ch.slice(5).map(change).join('')}</ul></details>` : '')
+    : '<p class="muted small">No changes yet. Run the checks first; after a few answers on the same check, it tunes itself.</p>';
 
   $('#mem-calib tbody').innerHTML = (m.calibration || []).length
     ? m.calibration.map(c => `<tr>
@@ -550,17 +606,62 @@ async function loadMemory() {
         <td class="num">${pct(c.reject_rate)}</td></tr>`).join('')
     : '<tr><td colspan="6" class="muted small">No decisions recorded yet.</td></tr>';
 
-  $('#mem-rules').innerHTML = (m.rules || []).length
-    ? m.rules.map(r => `<div style="padding:10px 0;border-bottom:1px solid var(--line)">
-        <div><strong>${r.statement}</strong></div>
-        <div class="small muted">${r.action} · ${r.confidence} confidence ·
-        upheld ${r.n_supporting}× · ${r.author || 'unknown'} · ${r.created || ''}</div></div>`).join('')
-    : '<p class="muted small">No rules yet. Rules are written from the reasons you give when reviewing.</p>';
+  $('#mem-examples').innerHTML = `<div class="big-number">${(m.n_examples || 0).toLocaleString()}</div>
+    <div class="muted small">answered flags it compares new flags against</div>`;
+
+  const box = $('#mem-llm-box');
+  box.classList.toggle('off', !v.llm);
+  if (!v.llm) {
+    $('#mem-llm').innerHTML = `<p class="muted small">Off in this version. Start the app with
+      <code>--llm sonnet</code> to have Claude write your answers up as rules
+      (about $0.05 per batch of answers).</p>`;
+  } else {
+    const n = m.answers_not_yet_in_rules || 0;
+    $('#mem-llm').innerHTML = `<p class="muted small">Claude reads your answers and their reasons,
+        and writes the patterns as rules you can read below.</p>
+      <button class="action primary" id="btn-rules" ${n && !m.writing_rules ? '' : 'disabled'}>
+        ${m.writing_rules ? 'Writing rules…' : `Write rules from ${n} new answer${n === 1 ? '' : 's'}`}</button>
+      <p class="small muted" id="rules-status" style="margin-top:8px">
+        ${n ? 'Takes about half a minute; uses the API.' : 'Answer some flags in step 3 first.'}</p>`;
+    const btn = $('#btn-rules');
+    if (btn) btn.onclick = writeRules;
+  }
+
+  // Rules that act come first, best supported first; context-only notes last.
+  const acting = r => (r.action === 'advisory' ? 1 : 0);
+  const rules = (m.rules || []).slice().sort((a, b) =>
+    acting(a) - acting(b) || b.n_supporting - a.n_supporting);
+  $('#mem-rules').innerHTML = rules.length
+    ? rules.map(r => `<div style="padding:10px 0;border-bottom:1px solid var(--line)">
+        <div><span class="origin ${r.origin === 'distilled' ? 'model' : ''}">${
+          r.origin === 'distilled' ? 'written by Claude' : 'written by a person'}</span>
+          <strong>${r.statement}</strong></div>
+        <div class="small muted">Covers: ${scopeText(r.scope)} · Action: ${ACTION[r.action] || r.action} ·
+        ${r.confidence} confidence · upheld ${r.n_supporting}× · from answers by ${r.author || 'unknown'}</div></div>`).join('')
+    : '<p class="muted small">No rules yet.</p>';
+}
+
+async function writeRules() {
+  const btn = $('#btn-rules');
+  btn.disabled = true;
+  btn.textContent = 'Writing rules…';
+  $('#rules-status').textContent = 'Claude is reading your answers. This takes about half a minute.';
+  const r = await post('/api/learn_rules');
+  if (!r.ok) {
+    $('#rules-status').innerHTML = `<span class="notice err">${r.error || 'Failed.'}</span>`;
+    btn.disabled = false;
+    return;
+  }
+  await loadMemory();
+  $('#rules-status').textContent =
+    `Done: ${r.n_rules} rule${r.n_rules === 1 ? '' : 's'} from ${r.n_answers} answers` +
+    (r.rejected.length ? `; ${r.rejected.length} proposed rule(s) refused by the safety checks.` : '.');
 }
 
 /* ---------- boot ---------- */
 loadOverview();
 api('/api/status').then(s => {
+  applyStatus(s);
   if (s.status === 'ready') {
     renderStages(s); showFindings(s); markDone();
     $('#btn-run').textContent = 'Run the checks again';

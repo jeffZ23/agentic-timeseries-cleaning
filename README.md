@@ -81,8 +81,18 @@ not just review:
 python src/hydro_fetch.py --out data_hydro    # real USGS gauge data
 python src/lro_fetch.py --out data_lro        # raw + technician-corrected sensor data (ground truth)
 python src/app.py --data data_hydro           # then open http://127.0.0.1:8000
+python src/app.py --data data_hydro --llm sonnet   # same app; Claude also writes rules
 python src/compare_usgs.py --data data_hydro  # our flags vs USGS's own quality codes
 ```
+
+Two versions, chosen at start-up. Both learn from every answer: a check that
+people keep turning down at a station becomes stricter there, and each new flag
+leans the way the most similar answered flags went. With `--llm sonnet` (or
+`opus`), Claude also reads the answers and their reasons and writes them up as
+readable rules; without it nothing leaves the machine and there is no API cost.
+On the Logan River test the rules removed about 20% more false alarms
+(see *Real-data development cycle*). Step 4 shows which version is running and
+what each way of learning has done.
 
 Four numbered steps, in plain language for an analyst who is not a programmer:
 

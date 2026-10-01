@@ -57,6 +57,14 @@ class AppState:
     knowledge: KnowledgeBase | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
+    # Which version is running. Both learn from every answer -- thresholds
+    # tune themselves and similar past answers re-score new flags. With a
+    # model set, Claude also writes the answers up as explicit rules.
+    llm_model: str | None = None
+    provider: object | None = None
+    distilled_ids: set = field(default_factory=set)
+    writing_rules: bool = False
+
     # -- lifecycle -----------------------------------------------------------
 
     def open_memory(self) -> None:
@@ -104,6 +112,52 @@ class AppState:
             self.status = "error"
             self.error = f"{type(exc).__name__}: {exc}"
             self.message = "Run failed"
+
+    # -- versions ---------------------------------------------------------------
+
+    def version(self) -> dict:
+        names = {"claude-sonnet-5-5": "Claude Sonnet 5.5", "claude-opus-5-5": "Claude Opus 5.5"}
+        if not self.llm_model:
+            return {"llm": False, "model": None,
+                    "label": "Learns from your answers (no LLM)"}
+        name = names.get(self.llm_model, self.llm_model)
+        return {"llm": True, "model": self.llm_model, "name": name,
+                "label": f"Learns from your answers + {name} writes rules"}
+
+    def write_rules(self) -> dict:
+        """Have the model turn this session's new answers into rules.
+
+        The model call runs without the lock -- it takes tens of seconds and
+        the analyst may keep reviewing meanwhile. Only answers given since the
+        last write are sent, so nothing is learned twice.
+        """
+        from review.distill import distill_points
+
+        if self.provider is None:
+            return {"ok": False, "error": "This version does not use an LLM."}
+        if self.writing_rules:
+            return {"ok": False, "error": "Already writing rules."}
+        with self.lock:
+            fresh = [p for p in self.points
+                     if p.label_source == "human" and p.id not in self.distilled_ids]
+            if not fresh:
+                return {"ok": False, "error": "No new answers since rules were last written."}
+            history = self.memory.history_digest(fresh, exclude_session=self.session_id)
+            self.writing_rules = True
+        try:
+            out = distill_points(fresh, self.provider, self.knowledge, self.session_id,
+                                 history=history)
+        finally:
+            self.writing_rules = False
+        with self.lock:
+            self.distilled_ids.update(p.id for p in fresh)
+            self.knowledge.load()
+            # New rules re-score what is still open, so the next question
+            # already reflects them.
+            self.knowledge.apply_to_points(self.points)
+            self.queue = [p for p in self.queue if not p.is_labeled]
+        return {"ok": True, "n_answers": len(fresh), "n_rules": out["n_items"],
+                "rules": out["items"], "rejected": out["rejected"]}
 
     # -- stretches ------------------------------------------------------------
 
