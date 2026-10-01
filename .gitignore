@@ -1,10 +1,9 @@
-# Generated benchmark artifacts — regenerate with `python src/generate.py`
-# (seeded and deterministic, so committing ~91MB of CSV is unnecessary)
-data/
-data_golden/
-figures/
-figures_golden/
-knowledge_golden/
+# Data, run outputs and memories: regenerate with the fetch/load/experiment
+# scripts. The USGS snapshot cannot be re-downloaded; back it up separately.
+data_*/
+runs/
+knowledge_*/
+figures*/
 
 # Python
 __pycache__/
@@ -13,34 +12,11 @@ __pycache__/
 .venv/
 venv/
 
-# Secrets — never commit credentials
+# Secrets: never commit credentials
 .env
 *.key
 secrets.*
 
-# macOS
+# Local tooling
 .DS_Store
-
-# Review artifacts (regenerate with hitl.py --reviewer web)
-review.html
-decisions.json
-data_golden2/
-knowledge_mem/
-knowledge_demo/
-*.sqlite
-knowledge_final/
-
-# Real data. data_hydro and data_lro can be re-downloaded (src/hydro_fetch.py,
-# src/lro_fetch.py). A USGS snapshot cannot: once USGS approves the period, the
-# provisional values are gone -- back snapshots up separately.
-data_hydro/
-data_hydro_snapshot*/
-data_lro/
-data_lro_hourly/
-knowledge_hydro/
-
-# Experiment runs (regenerate: python src/experiment_lro.py)
-runs/
-knowledge_lro_nollm/
-knowledge_lro_llm/
 .claude/

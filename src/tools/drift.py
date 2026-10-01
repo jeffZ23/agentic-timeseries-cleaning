@@ -7,8 +7,9 @@ regional signal. This tool compares each sensor to a robust network reference
 built from its peers, then removes slow (linear) drift and abrupt (step)
 offsets from the residual.
 
-This is the clearest illustration of why multivariate, multi-sensor framing
-matters -- the correction is structurally impossible for a univariate agent.
+It only works where the stations genuinely move together. On rivers most do
+not -- tributaries join between gauges -- so a series is corrected only when
+its measured agreement with the others says the reference is evidence.
 """
 
 from __future__ import annotations
@@ -148,8 +149,8 @@ def correct_drift(
             noise = _noise_floor(resid)
             resid_by_sensor[sensor] = resid
             # Practical floor scales with the series: a 2.5-unit shift means
-            # something on temperature (scatter ~1.8) and nothing on humidity
-            # (scatter ~5). An absolute floor alone cannot express that.
+            # something on water temperature and nothing on conductance in
+            # the hundreds. An absolute floor alone cannot express that.
             series_min_offset = max(series_min_offset, practical_floor * noise)
 
             correction = np.zeros(len(resid))
@@ -215,10 +216,10 @@ def correct_drift(
         # (B) Network corroboration guard. A calibration fault belongs to one
         # instrument. When most sensors of a variable show a level shift of the
         # same sign within the same few weeks, that is the season changing how
-        # sites relate to each other -- heating season lifting roadside PM more
-        # than background, humidity regimes shifting in spring -- not five
-        # sensors failing in unison. Correcting it would erase a real regional
-        # signal, the drift analogue of deleting a pollution episode. Such
+        # sites relate to each other -- snowmelt reaching the valley later than
+        # the headwaters, a tributary's season -- not five sensors failing in
+        # unison. Correcting it would erase a real regional signal, the drift
+        # analogue of deleting a storm peak. Such
         # shared steps are suppressed; only isolated shifts survive to be
         # corrected. Same principle as the episode guard, applied to drift.
         steps = {
@@ -244,8 +245,7 @@ def correct_drift(
 
         # Same guard for slow trends. A slope shared by most sensors of a
         # variable, in the same direction, is seasonality expressing itself
-        # differently across sites (heating season lifts roadside PM2.5 more
-        # than a background site), not every instrument drifting in unison.
+        # differently across sites, not every instrument drifting in unison.
         trends = {
             s: c[1]["trend"]["total_drift"]
             for s, c in candidates.items()
@@ -390,7 +390,7 @@ def _noise_floor(resid: np.ndarray, window: int = 24) -> float:
 
     The naive estimate -- robust scale of first differences -- is wrong in two
     ways that compound. Differencing white noise inflates sigma by sqrt(2), and
-    any genuine hour-to-hour air-quality variation that survives peer
+    any genuine hour-to-hour variation that survives peer
     subtraction leaks in as "noise". Together they roughly doubled the floor, so
     a plain 9.6-unit recalibration step scored 3.5 sigma against a 4 sigma gate
     and was never corrected. Measuring scatter around a rolling median instead

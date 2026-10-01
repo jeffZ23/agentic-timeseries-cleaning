@@ -1,17 +1,13 @@
 """Shared mutable state for a cleaning run.
 
-The agent never handles the data frame directly. Instead every tool reads and
-writes a `CleaningSession`, which owns:
+Every detection tool reads and writes a `CleaningSession`, which owns:
 
   * `frame`   the working panel (long format: timestamp, sensor_id, variable,
               value, plus tool-added flag columns)
-  * `log`     an ordered record of every tool invocation and its summary, which
-              becomes the agent's audit trail and the paper's provenance record
+  * `log`     an ordered record of every tool invocation and its summary -- the
+              audit trail of what ran, with which settings
   * flag columns that tools add to mark suspect/repaired cells without deleting
     data, so decisions remain reversible and inspectable
-
-Keeping data out of the model context (the agent sees only summaries) is what
-makes the approach scale to real archives.
 """
 
 from __future__ import annotations
@@ -45,9 +41,9 @@ class CleaningSession:
     frame: pd.DataFrame
     log: list[ActionRecord] = field(default_factory=list)
     _step: int = 0
-    # Optional per-series detector overrides derived from expert memory. Tools
-    # consult it if present; the agent never sees it. This is how prior human
-    # judgement changes what gets flagged, not just what gets filtered after.
+    # Optional per-series detector overrides derived from analysts' answers.
+    # Tools consult it if present. This is how past judgement changes what gets
+    # flagged, not just what gets filtered afterwards.
     policy: object | None = None
     # Per (sensor, variable): does the rest of the network track this station?
     # Filled by point extraction; read by the interface.

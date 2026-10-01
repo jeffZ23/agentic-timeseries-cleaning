@@ -7,8 +7,8 @@ hydrology, which is the focus of the current work.
 
     from domain import VALID_RANGES, SENTINEL_CODES
 
-Domain-specific extras (river topology, DO saturation) live on `ACTIVE` and are
-reached explicitly, so a tool that needs them says so.
+Domain-specific extras (station lists, USGS parameter codes) live on `ACTIVE`
+and are reached explicitly, so a tool that needs them says so.
 """
 
 from __future__ import annotations
@@ -32,9 +32,4 @@ DETECTION_LIMITS = ACTIVE.DETECTION_LIMITS
 SENTINEL_CODES = ACTIVE.SENTINEL_CODES
 PRIMARY_VARS = ACTIVE.PRIMARY_VARS
 ANCILLARY = ACTIVE.ANCILLARY
-CONSISTENCY_RULES = getattr(ACTIVE, "CONSISTENCY_RULES", ())
 
-# Historical name for PRIMARY_VARS, kept so existing tools keep importing
-# cleanly across the domain switch.
-POLLUTANTS = PRIMARY_VARS
-METEOROLOGY = ANCILLARY

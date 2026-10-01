@@ -84,7 +84,7 @@ def scan(
     points = extract_points(session)
     adjustments = extract_adjustments(session)
     settled = recall_points(points, memory) if memory is not None else 0
-    rules = knowledge.apply_to_points(points) if knowledge is not None else {}
+    rules = knowledge.apply(points) if knowledge is not None else {}
     propagation = propagate_labels(
         points,
         prior_weight=prior_weight,

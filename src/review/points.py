@@ -40,8 +40,6 @@ REVIEWABLE_FLAGS = {
     "flag_impossible": "impossible",
     "flag_spike": "spike",
     "flag_flatline": "flatline",
-    "flag_noise_burst": "noise_burst",
-    "flag_inconsistent": "inconsistent",
 }
 
 # Findings that are about a whole SEGMENT of a series, not a point. Calibration
@@ -64,9 +62,7 @@ DETECTOR_PRIORS = {
     "sentinel": 0.99,
     "impossible": 0.95,
     "flatline": 0.70,
-    "noise_burst": 0.62,
     "spike": 0.60,
-    "inconsistent": 0.55,
     "drift": 0.50,
 }
 

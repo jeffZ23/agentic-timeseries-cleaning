@@ -1,8 +1,9 @@
-"""Golden set for detect_outliers: the episode guard is the project's headline.
+"""Golden set for the spike and stuck-sensor checks.
 
-A transient spike on one sensor must be flagged. A sustained elevation shared
-by the whole network must be spared. Getting the second one wrong is how naive
-cleaning destroys real pollution events.
+A transient spike on one sensor must be flagged. A sustained rise shared by the
+whole network must be spared -- getting that wrong is how naive cleaning
+deletes real storm peaks. A sensor repeating one value bit-for-bit is stuck; a
+slowly varying one is not.
 """
 
 import numpy as np
@@ -31,7 +32,7 @@ def test_network_wide_episode_is_spared(session_factory):
     df = smooth_panel()
     for sensor in SENSORS:
         m = cell_mask(df, sensor, "2024-06-04 00:00", "2024-06-06 23:00")
-        df.loc[m, "value"] = df.loc[m, "value"] * 4.0  # regional haze
+        df.loc[m, "value"] = df.loc[m, "value"] * 4.0  # a storm reaching every station
 
     s = session_factory(df)
     out = detect_outliers(s, window=25, n_sigma=5.0, episode_min_run=3, episode_corroboration=0.5)

@@ -32,8 +32,6 @@ const CHECK = {
   flatline:     'Sensor stuck on one value',
   sentinel:     'Error code instead of a reading',
   impossible:   'Physically impossible value',
-  noise_burst:  'Reading became erratic',
-  inconsistent: 'Disagrees with a related measurement',
   drift:        'Gauge drifting from its neighbours'
 };
 const niceVar = v => LABEL[v] || v;
@@ -546,7 +544,6 @@ const PARAM = {
   n_sigma:    v => `a jump must sit ${fmt(v)} typical spreads from normal`,
   min_run:    v => `a stuck stretch must last ${fmt(v, 0)} hours`,
   min_offset: v => `a drift must exceed ${fmt(v)} units`,
-  ratio:      v => `erratic readings must be ${fmt(v)}× noisier than usual`,
 };
 const ACTION = {confirm: 'treat as a fault', suppress: 'dismiss the flag', advisory: 'context only'};
 const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];

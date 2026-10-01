@@ -1,12 +1,8 @@
-# Core (required)
 numpy>=2.0
 pandas>=2.2
-matplotlib>=3.9
+pyyaml>=6.0        # rules are stored as markdown with YAML front matter
+matplotlib>=3.9    # learning-curve plots only
 
-# Agent providers — install whichever you use.
-# anthropic: for --provider anthropic (Claude)
+# Only for the --llm version of the app and LLM experiment runs.
 anthropic>=0.40
-# openai: for --provider openai, including local OpenAI-compatible
-# endpoints (Ollama, vLLM, LM Studio) via --base-url. Imported lazily,
-# so it is only needed if you actually use that provider.
-# openai>=1.50
+# openai>=1.50     # for OpenAI-compatible or local endpoints (imported lazily)

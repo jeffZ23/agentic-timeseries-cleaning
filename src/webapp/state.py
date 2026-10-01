@@ -154,7 +154,7 @@ class AppState:
             self.knowledge.load()
             # New rules re-score what is still open, so the next question
             # already reflects them.
-            self.knowledge.apply_to_points(self.points)
+            self.knowledge.apply(self.points)
             self.queue = [p for p in self.queue if not p.is_labeled]
         return {"ok": True, "n_answers": len(fresh), "n_rules": out["n_items"],
                 "rules": out["items"], "rejected": out["rejected"]}

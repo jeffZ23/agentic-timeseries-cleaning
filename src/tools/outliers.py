@@ -1,8 +1,8 @@
 """Outlier and flatline detection.
 
 `detect_outliers` is the tool where the domain argument lives. A generic
-threshold flags every extreme value, which for air quality means deleting real
-multi-day pollution episodes -- destroying exactly the signal a scientist
+threshold flags every extreme value, which for a river means deleting real
+storm and snowmelt peaks -- destroying exactly the signal a hydrologist
 cares about. This tool uses a Hampel filter (robust rolling median + MAD) but
 adds an *episode guard*: a run of consecutive high values that is corroborated
 by the sensor's neighbours is treated as a genuine regional event, not a fault.
@@ -105,8 +105,8 @@ def detect_outliers(
         episode_corroboration: if, during such a run, at least this fraction of
             the *other* sensors are also elevated (top-tercile of their own
             distribution) at the same timestamps, the run is spared as a genuine
-            regional pollution episode.
-        drop_to_nan: replace confirmed spikes with NaN for later imputation.
+            regional event, such as a storm or snowmelt peak.
+        drop_to_nan: set confirmed spikes aside as NaN (original kept in value_original).
 
     Rationale: sensor faults are brief and local; regional haze is sustained and
     spatially coherent. The episode guard encodes that physical distinction,
@@ -256,11 +256,11 @@ def detect_flatlines(
         min_run: minimum consecutive equal samples to call a flatline.
         atol: absolute tolerance for "equal". Kept near-exact on purpose: a
             stuck sensor repeats its last reading bit-for-bit, whereas a
-            genuinely stable period (overnight ozone near the detection floor,
-            flat humidity) still fluctuates at the least-significant digit. A
+            genuinely stable period (low-flow nights, water near freezing)
+            still fluctuates at the least-significant digit. A
             loose tolerance here flags those real plateaus as faults -- the
             precision trap that a naive constant-run detector falls into.
-        drop_to_nan: NaN the flagged run for later imputation.
+        drop_to_nan: set the flagged run aside as NaN (original kept).
 
     Only repetition reveals this fault; the values themselves are in range, so
     no threshold method would catch it.

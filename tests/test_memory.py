@@ -1,353 +1,272 @@
-"""Golden set for the memory tiers: the properties that make learning safe.
+"""Golden set for learning from answers: the properties that make it safe.
 
 These are the guarantees an agency relies on. Each is a small, exact scenario:
 a repeat is recalled, a disagreement is surfaced not averaged, calibration
-waits for evidence and then moves bounded, and a single voice can never
-promote a rule to act on its own.
+waits for evidence and then moves a bounded step, a single voice can never
+promote a rule to act alone, a model-written rule can only move a check the way
+its evidence points, and past answers steer similar new readings.
 """
 
-from review.candidates import AnomalyEvent
+import json
+
+from review.distill import _consistent, distill_points
 from review.knowledge import KnowledgeBase, KnowledgeItem, make_item
+from review.loop import recall_points
 from review.memory import MIN_EVIDENCE, MemoryStore
+from review.points import AnomalyPoint, classify, propagate_labels
 
 
-def _event(eid="e1", detector="spike", sensor="S1", variable="pm25", **kw) -> AnomalyEvent:
-    e = AnomalyEvent(
-        id=eid, sensor_id=sensor, variable=variable, detector=detector,
-        start="2024-06-01 00:00:00", end="2024-06-01 02:00:00", n_points=3,
-        runs=[["2024-06-01 00:00:00", "2024-06-01 02:00:00"]], confidence=0.5, verdict="dubious",
+def _point(pid="p1", detector="spike", sensor="S1", variable="turbidity", value=10.0,
+           month=6, z=8.0, run=1, conf=0.6, label=None, who="alice") -> AnomalyPoint:
+    p = AnomalyPoint(
+        id=pid, sensor_id=sensor, variable=variable, detector=detector, value=value,
+        timestamp=f"2019-{month:02d}-15 12:00:00", run_length=run,
+        evidence={"value": value, "month": month, "hour": 12, "robust_z_local": z,
+                  "robust_z_series": z / 2, "network_residual_z": None,
+                  "pct_in_series": 0.9, "run_length": run, "peers_informative": False},
     )
-    for k, v in kw.items():
-        setattr(e, k, v)
-    return e
+    p.confidence, p.verdict = conf, classify(conf)
+    if label:
+        p.label, p.labeled_by, p.label_source, p.label_reason = label, who, "human", "because"
+    return p
 
 
-def _decided(e: AnomalyEvent, verdict: str, who: str, reason="because") -> AnomalyEvent:
-    e.human_verdict, e.human_reason, e.reviewed_by, e.reviewed_at = verdict, reason, who, "t"
-    return e
+def _answer(mem, label, who="alice", session="s1", **kw) -> AnomalyPoint:
+    p = _point(label=label, who=who, **kw)
+    mem.record_point(p, session, source="human")
+    return p
 
 
-# --- episodic --------------------------------------------------------------
+# --- the ledger -------------------------------------------------------------
 
-def test_exact_repeat_is_recalled_and_not_asked_again(tmp_path):
+def test_an_answered_reading_is_recalled_and_not_asked_again(tmp_path):
     mem = MemoryStore(tmp_path / "m.sqlite")
-    mem.record(_decided(_event(), "rejected", "alice", "fireworks"), "s1", "human")
-
-    again = _event()  # same content -> same id
-    out = mem.apply_recall([again])
-    assert out["n_recalled"] == 1
-    assert again.human_verdict == "rejected"
-    assert again.reviewed_by == "ledger:alice"
-    assert "fireworks" in again.human_reason
+    _answer(mem, "normal", pid="r1")
+    again = _point(pid="r1")
+    assert recall_points([again], mem) == 1
+    assert again.label == "normal" and again.label_source == "ledger"
 
 
 def test_reviewer_disagreement_is_a_conflict_not_a_coin_flip(tmp_path):
     mem = MemoryStore(tmp_path / "m.sqlite")
-    mem.record(_decided(_event(), "rejected", "alice"), "s1", "human")
-    mem.record(_decided(_event(), "confirmed", "bob"), "s2", "human")
-
-    e = _event()
-    out = mem.apply_recall([e])
-    assert out["n_conflicts"] == 1 and out["n_recalled"] == 0
-    assert not e.is_settled, "a disagreement must stay open for a third opinion"
-    assert "disagreed" in e.explanation
+    _answer(mem, "normal", who="alice", pid="r1")
+    _answer(mem, "anomaly", who="bob", pid="r1")
+    r = mem.recall("r1")
+    assert r.conflict and r.verdict is None
+    assert recall_points([_point(pid="r1")], mem) == 0, "a disagreement must go back to a person"
 
 
-def test_system_never_learns_from_its_own_recalls(tmp_path):
+def test_an_answer_extended_to_a_stretch_counts_once(tmp_path):
     mem = MemoryStore(tmp_path / "m.sqlite")
-    e = _decided(_event(), "rejected", "ledger:alice")
-    mem.record(e, "s1", "recall")  # non-primary source
-    assert mem.recall("e1").verdict is None, "an echo was treated as a primary decision"
-    assert mem.calibration() == {}, "echoes must not feed calibration"
+    p = _answer(mem, "normal", pid="anchor")
+    for i in range(10):   # "apply my answer to all readings in this stretch"
+        mate = _point(pid=f"mate{i}", label="normal")
+        mem.record_point(mate, "s1", source="stretch")
+    assert recall_points([_point(pid="mate3")], mem) == 1, "stretch answers still settle readings"
+    counts = mem.calibration()[("spike", "S1", "turbidity")]
+    assert counts["rejected"] == 1, "one judgement must not calibrate like eleven"
+    assert [e["id"] for e in mem.labeled_examples()] == [p.id]
 
 
-# --- calibration -----------------------------------------------------------
+# --- calibration -------------------------------------------------------------
 
-def test_calibration_waits_for_evidence_then_tightens_within_bounds(tmp_path):
+def test_calibration_waits_for_evidence_then_tightens_one_bounded_step(tmp_path):
     mem = MemoryStore(tmp_path / "m.sqlite")
     defaults = {"spike": {"n_sigma": 5.0}}
-
-    # below the evidence threshold: no change, however lopsided
     for i in range(MIN_EVIDENCE - 1):
-        mem.record(_decided(_event(eid=f"r{i}"), "rejected", "alice"), f"s{i}", "human")
-    assert mem.build_policy(defaults).overrides == {}
-
-    # one more rejection crosses the threshold -> stricter on that series only
-    mem.record(_decided(_event(eid="rX"), "rejected", "alice"), "sX", "human")
+        _answer(mem, "normal", pid=f"r{i}")
+    assert mem.build_policy(defaults).overrides == {}, "acted before there was evidence"
+    _answer(mem, "normal", pid="last")
     pol = mem.build_policy(defaults)
-    p = pol.params("spike", "S1", "pm25", {"n_sigma": 5.0})
-    assert p["n_sigma"] > 5.0 and p["n_sigma"] <= 10.0, "adjustment missing or unbounded"
-    assert pol.params("spike", "S2", "pm25", {"n_sigma": 5.0})["n_sigma"] == 5.0, (
-        "calibration leaked onto a series with no evidence"
-    )
-    assert any("rejected" in n for n in pol.notes), "every adjustment must carry a reason"
+    assert pol.params("spike", "S1", "turbidity", {"n_sigma": 5.0})["n_sigma"] == 7.5
+    assert pol.params("spike", "S2", "turbidity", {"n_sigma": 5.0})["n_sigma"] == 5.0
+    assert pol.changes and pol.changes[0]["rejected"] == MIN_EVIDENCE
 
 
-# --- semantic: the hard gate ------------------------------------------------
-
-def test_single_session_can_never_produce_a_high_confidence_rule(tmp_path):
-    kb = KnowledgeBase(tmp_path)
-    item = make_item(kind="rule", statement="x is fine", scope={"detector": "spike"},
-                     action="suppress", rationale="", author="alice", session_id="s1",
-                     confidence="high")  # declared high -- must be ignored
-    kb.add(item)
-    loaded = kb.load().items[0]
-    assert loaded.confidence == "medium"
-
-
-def test_same_person_three_times_is_still_not_high(tmp_path):
-    kb = KnowledgeBase(tmp_path)
-    for s in ("s1", "s2", "s3"):
-        kb.add(make_item(kind="rule", statement="x is fine", scope={"detector": "spike"},
-                         action="suppress", rationale="", author="alice", session_id=s))
-    loaded = kb.load().items[0]
-    assert loaded.n_supporting == 3 and loaded.confidence == "medium"
-
-
-def test_three_sessions_from_two_reviewers_earns_high_and_then_auto_resolves(tmp_path):
-    kb = KnowledgeBase(tmp_path)
-    for s, who in (("s1", "alice"), ("s2", "bob"), ("s3", "alice")):
-        kb.add(make_item(kind="rule", statement="x is fine", scope={"detector": "spike"},
-                         action="suppress", rationale="", author=who, session_id=s))
-    kb.load()
-    assert kb.items[0].confidence == "high"
-    assert sorted(kb.items[0].reviewers) == ["alice", "bob"]
-
-    e = _event()
-    out = kb.apply([e])
-    assert out["n_auto_resolved"] == 1 and e.human_verdict == "rejected"
-    assert e.reviewed_by.startswith("knowledge:")
-
-
-def test_medium_rule_is_advisory_only(tmp_path):
-    kb = KnowledgeBase(tmp_path)
-    kb.add(make_item(kind="rule", statement="x is fine", scope={"detector": "spike"},
-                     action="suppress", rationale="", author="alice", session_id="s1"))
-    kb.load()
-    e = _event()
-    assert kb.apply([e])["n_auto_resolved"] == 0 and not e.is_settled
-    assert "x is fine" in kb.advisory_context(), "medium knowledge must still inform triage"
-
-
-def test_rule_detector_params_reach_the_policy(tmp_path):
-    kb = KnowledgeBase(tmp_path)
-    kb.add(make_item(kind="sensor_note", statement="S1 is a noisy unit",
-                     scope={"detector": "spike", "sensor_id": "S1"}, action="advisory",
-                     rationale="", author="alice", session_id="s1",
-                     detector_params={"n_sigma": 7.0}))
+def test_confirmations_never_loosen_a_check(tmp_path):
     mem = MemoryStore(tmp_path / "m.sqlite")
-    pol = mem.build_policy({"spike": {"n_sigma": 5.0}}, rules=kb.load().items)
-    assert pol.params("spike", "S1", "pm25", {"n_sigma": 5.0})["n_sigma"] == 7.0
-    assert pol.params("spike", "S2", "pm25", {"n_sigma": 5.0})["n_sigma"] == 5.0
+    for i in range(15):
+        _answer(mem, "anomaly", pid=f"r{i}", sensor=f"S{i % 3}")
+    assert mem.build_policy({"spike": {"n_sigma": 5.0}}).overrides == {}
 
 
-# --- distillation: action must agree with the evidence ----------------------
-
-from review.distill import _verdict_consistency
-
-
-def _rule(action, scope=None):
-    return make_item(kind="rule", statement="s", scope=scope or {"detector": "impossible"},
-                     action=action, rationale="", author="alice", session_id="s1")
-
-
-def test_suppress_rule_contradicting_confirmed_flags_is_rejected():
-    """The exact failure from the first live run: 'these are genuine faults'
-    tagged suppress, which would auto-dismiss flags the expert confirmed."""
-    reviewed = [_decided(_event(eid=f"e{i}", detector="impossible"), "confirmed", "alice") for i in range(3)]
-    ok, why = _verdict_consistency(_rule("suppress"), reviewed)
-    assert not ok and "should be 'confirm'" in why
-
-
-def test_confirm_rule_contradicting_rejected_flags_is_rejected():
-    reviewed = [_decided(_event(eid=f"e{i}", detector="impossible"), "rejected", "alice") for i in range(3)]
-    ok, why = _verdict_consistency(_rule("confirm"), reviewed)
-    assert not ok and "should be 'suppress'" in why
-
-
-def test_action_matching_the_evidence_passes():
-    reviewed = [_decided(_event(eid=f"e{i}", detector="impossible"), "rejected", "alice") for i in range(3)]
-    assert _verdict_consistency(_rule("suppress"), reviewed) == (True, "")
-
-
-def test_acting_rule_with_no_matching_evidence_is_rejected_but_advisory_passes():
-    reviewed = [_decided(_event(eid="e1", detector="spike"), "confirmed", "alice")]
-    ok, _ = _verdict_consistency(_rule("confirm", {"detector": "flatline"}), reviewed)
-    assert not ok
-    assert _verdict_consistency(_rule("advisory", {"detector": "flatline"}), reviewed) == (True, "")
-
-
-# --- identity: agreement must accumulate across different wordings -----------
-
-def test_differently_worded_rules_with_same_behaviour_merge(tmp_path):
-    """Two sessions never phrase a rule identically. If identity followed the
-    wording, n_supporting would be stuck at 1 and `high` unreachable."""
-    kb = KnowledgeBase(tmp_path)
-    kb.add(make_item(kind="rule", statement="Flatline flags are genuine stuck-sensor faults.",
-                     scope={"detector": "flatline"}, action="confirm", rationale="six events",
-                     author="alice", session_id="s1"))
-    kb.add(make_item(kind="rule", statement="A value pinned constant for hours is a real fault.",
-                     scope={"detector": "flatline"}, action="confirm", rationale="two more",
-                     author="bob", session_id="s2"))
-    items = kb.load().items
-    assert len(items) == 1
-    assert items[0].n_supporting == 2 and sorted(items[0].reviewers) == ["alice", "bob"]
-    assert items[0].statement.startswith("Flatline flags"), "first wording must stay stable"
-    assert "two more" in items[0].rationale, "later evidence must be kept"
-
-
-def test_same_scope_opposite_actions_stay_separate(tmp_path):
-    kb = KnowledgeBase(tmp_path)
-    kb.add(make_item(kind="rule", statement="a", scope={"detector": "spike"}, action="confirm",
-                     rationale="", author="alice", session_id="s1"))
-    kb.add(make_item(kind="rule", statement="b", scope={"detector": "spike"}, action="suppress",
-                     rationale="", author="alice", session_id="s2"))
-    assert len(kb.load().items) == 2
-
-
-# --- ledger digest feeds distillation ---------------------------------------
-
-from review.distill import distill_session
-
-
-class _CapturingProvider:
-    """Records the prompt it is given and proposes nothing. No API calls."""
-    def __init__(self): self.system = self.user_message = None
-    def complete(self, *, system, user_message):
-        self.system, self.user_message = system, user_message
-        return "[]"
-
-
-def test_history_digest_summarises_prior_sessions_only(tmp_path):
+def test_network_wide_tightening_needs_many_stations(tmp_path):
     mem = MemoryStore(tmp_path / "m.sqlite")
-    # two earlier sessions, two reviewers, on SUB002/no2 drift
-    mem.record(_decided(_event(eid="a", detector="drift", sensor="SUB002", variable="no2"),
-                        "rejected", "alice", "tracks neighbours"), "s1", "human")
-    mem.record(_decided(_event(eid="b", detector="drift", sensor="SUB002", variable="no2"),
-                        "confirmed", "bob", "recalibrated in March"), "s2", "human")
-    # the current session's row must be excluded, and so must system echoes
-    mem.record(_decided(_event(eid="c", detector="drift", sensor="SUB002", variable="no2"),
-                        "rejected", "carol"), "s3", "human")
-    mem.record(_decided(_event(eid="d", detector="drift", sensor="SUB002", variable="no2"),
-                        "rejected", "ledger:alice"), "s0", "recall")
-
-    now = [_event(eid="c", detector="drift", sensor="SUB002", variable="no2"),
-           _event(eid="z", detector="spike", sensor="URB001", variable="pm25")]  # no history
-    digest = mem.history_digest(now, exclude_session="s3")
-
-    assert len(digest) == 1, "series without prior decisions must not appear"
-    d = digest[0]
-    assert (d["detector"], d["sensor"], d["variable"]) == ("drift", "SUB002", "no2")
-    assert d["confirmed"] == 1 and d["rejected"] == 1
-    assert d["n_sessions"] == 2 and d["reviewers"] == ["alice", "bob"]
-    assert set(d["example_reasons"]) == {"tracks neighbours", "recalibrated in March"}
+    for i in range(12):   # two stations only: not network-wide evidence
+        _answer(mem, "normal", pid=f"a{i}", sensor=f"S{i % 2}", variable=f"v{i % 4}")
+    assert ("spike", "*", "*") not in mem.build_policy({"spike": {"n_sigma": 5.0}}).overrides
+    for i in range(6):
+        _answer(mem, "normal", pid=f"b{i}", sensor="S2", variable=f"v{i % 4}")
+    pol = mem.build_policy({"spike": {"n_sigma": 5.0}})
+    assert pol.params("spike", "S9", "other", {"n_sigma": 5.0})["n_sigma"] == 7.5
 
 
-def test_distillation_prompt_carries_the_ledger_digest(tmp_path):
-    kb = KnowledgeBase(tmp_path)
-    prov = _CapturingProvider()
-    reviewed = [_decided(_event(eid="e1", detector="drift", sensor="SUB002", variable="no2"),
-                         "rejected", "carol", "siting difference")]
-    history = [{"detector": "drift", "sensor": "SUB002", "variable": "no2",
-                "confirmed": 1, "rejected": 1, "n_sessions": 2,
-                "reviewers": ["alice", "bob"], "example_reasons": ["tracks neighbours"]}]
+# --- rules: confidence is earned, and graded --------------------------------
 
-    out = distill_session(reviewed, prov, kb, "s3", history=history)
-
-    assert out["n_history_series"] == 1
-    assert "prior_history" in prov.user_message
-    assert '"n_sessions": 2' in prov.user_message and "tracks neighbours" in prov.user_message
-    assert "prior_history" in prov.system, "the model must be told how to weigh history"
-    # and without history the section is simply absent
-    distill_session(reviewed, prov, kb, "s3")
-    assert "prior_history" not in prov.user_message
+def _rule(kb_dir, author, session, action="suppress", scope=None, **kw) -> KnowledgeItem:
+    kb = KnowledgeBase(kb_dir)
+    kb.add(make_item(kind="rule", statement="x is fine", rationale="", author=author,
+                     session_id=session, action=action,
+                     scope=scope or {"detector": "spike", "sensor_id": "S1"}, **kw))
+    return kb.load().items[0]
 
 
-def test_confirmations_without_a_written_reason_still_reach_distillation(tmp_path):
-    """Seen live: an analyst removed 22 flags without typing reasons and the
-    distiller saw none of them. A verdict is evidence even when silent."""
-    kb = KnowledgeBase(tmp_path)
-    prov = _CapturingProvider()
-    silent = [_decided(_event(eid=f"e{i}", detector="flatline"), "confirmed", "jeff", reason="")
-              for i in range(3)]
-    out = distill_session(silent, prov, kb, "s1")
-    assert out["n_reviewed"] == 3
-    assert prov.user_message.count('"expert_verdict": "confirmed"') == 3
+def test_one_session_or_one_person_never_earns_high(tmp_path):
+    assert _rule(tmp_path, "alice", "s1").confidence == "medium"
+    for s in ("s2", "s3"):
+        item = _rule(tmp_path, "alice", s)
+    assert item.n_supporting == 3 and item.confidence == "medium", "one voice repeated is still one voice"
 
 
-# --- calibration levels: broad adjustments need broad evidence --------------
+def test_three_sessions_from_two_people_earn_high_and_settle_readings(tmp_path):
+    _rule(tmp_path, "alice", "s1")
+    _rule(tmp_path, "bob", "s2")
+    item = _rule(tmp_path, "alice", "s3")
+    assert item.confidence == "high"
+    p = _point()
+    assert KnowledgeBase(tmp_path).load().apply([p])["n_settled"] == 1
+    assert p.label == "normal" and p.label_source == "rule"
 
-def test_network_wide_calibration_needs_many_sensors_and_then_applies_everywhere(tmp_path):
-    """Rejections spread over the network tighten the detector everywhere;
-    the same number on one sensor tightens only that sensor."""
+
+def test_a_medium_rule_only_leans_a_decision(tmp_path):
+    _rule(tmp_path, "alice", "s1")
+    p = _point(conf=0.6)
+    out = KnowledgeBase(tmp_path).load().apply([p])
+    assert out == {"n_settled": 0, "n_shifted": 1}
+    assert p.label is None and abs(p.confidence - 0.35) < 1e-9
+
+
+def test_rule_conditions_on_value_month_and_stretch_length():
+    ice = KnowledgeItem(id="ice", kind="rule", statement="near 0 C in winter is ice",
+                        action="suppress", scope={"detector": "flatline", "variable": "water_temp",
+                                                  "months": [12, 1, 2], "value_min": -0.5,
+                                                  "value_max": 0.5, "min_run_length": 6})
+    winter = _point(detector="flatline", variable="water_temp", value=0.0, month=1, run=24)
+    summer = _point(detector="flatline", variable="water_temp", value=0.0, month=7, run=24)
+    warm = _point(detector="flatline", variable="water_temp", value=4.0, month=1, run=24)
+    brief = _point(detector="flatline", variable="water_temp", value=0.0, month=1, run=3)
+    assert ice.matches(winter)
+    assert not any(ice.matches(p) for p in (summer, warm, brief))
+
+
+def test_a_person_written_rule_may_set_a_threshold_either_way(tmp_path):
     mem = MemoryStore(tmp_path / "m.sqlite")
-    defaults = {"spike": {"n_sigma": 5.0}}
-    for i in range(10):   # all on ONE sensor: not a network pattern
-        mem.record(_decided(_event(eid=f"a{i}", sensor="S1", variable=["pm25", "no2"][i % 2]),
-                            "rejected", "jeff"), f"s{i}", "human")
-    pol = mem.build_policy(defaults)
-    assert ("spike", "*", "*") not in pol.overrides, "one sensor is not the network"
-    assert ("spike", "S1", "*") in pol.overrides, "10 decisions over 2 variables is a sensor pattern"
-    assert pol.params("spike", "S9", "pm25", {"n_sigma": 5.0})["n_sigma"] == 5.0
-
-    mem2 = MemoryStore(tmp_path / "m2.sqlite")
-    for i in range(12):   # spread over three sensors -> network-wide
-        mem2.record(_decided(_event(eid=f"b{i}", sensor=f"S{i % 3}", variable=["pm25", "no2"][i % 2]),
-                             "rejected", "jeff"), f"s{i}", "human")
-    pol2 = mem2.build_policy(defaults)
-    assert ("spike", "*", "*") in pol2.overrides
-    assert pol2.params("spike", "S9", "pm25", {"n_sigma": 5.0})["n_sigma"] == 7.5
-    assert any("network-wide" in n for n in pol2.notes)
-
-
-def test_confirmations_never_loosen_a_detector(tmp_path):
-    """Seen live: 14/15 confirmed spikes loosened n_sigma 5.0 -> 4.25 and every
-    added flag was false. The queue shows the extremes; confirming them says
-    nothing about the marginal readings nobody saw."""
-    mem = MemoryStore(tmp_path / "m.sqlite")
-    for i in range(30):
-        mem.record(_decided(_event(eid=f"c{i}", sensor=f"S{i % 3}", variable="pm25"),
-                            "confirmed", "jeff"), f"s{i}", "human")
-    pol = mem.build_policy({"spike": {"n_sigma": 5.0}, "drift": {"min_offset": 2.0}})
-    assert pol.overrides == {}, f"confirmations moved a threshold: {pol.notes}"
-
-
-def test_an_expert_rule_pin_beats_the_statistic(tmp_path):
-    mem = MemoryStore(tmp_path / "m.sqlite")
-    for i in range(12):   # network says: too many false spikes -> 7.5 everywhere
-        mem.record(_decided(_event(eid=f"b{i}", sensor=f"S{i % 3}", variable="pm25"),
-                            "rejected", "jeff"), f"s{i}", "human")
-    kb = KnowledgeBase(tmp_path)
-    kb.add(make_item(kind="sensor_note", statement="S7 is a reference-grade unit",
+    for i in range(12):   # calibration: stricter everywhere
+        _answer(mem, "normal", pid=f"r{i}", sensor=f"S{i % 3}", variable=f"v{i % 2}")
+    rule = make_item(kind="sensor_note", statement="S7 is a reference-grade unit",
                      scope={"detector": "spike", "sensor_id": "S7"}, action="advisory",
-                     rationale="", author="jeff", session_id="s1", detector_params={"n_sigma": 4.0}))
-    pol = mem.build_policy({"spike": {"n_sigma": 5.0}}, rules=kb.load().items)
-    assert pol.params("spike", "S0", "pm25", {"n_sigma": 5.0})["n_sigma"] == 7.5
-    assert pol.params("spike", "S7", "pm25", {"n_sigma": 5.0})["n_sigma"] == 4.0
+                     rationale="", author="jeff", session_id="s1", detector_params={"n_sigma": 4.0})
+    pol = mem.build_policy({"spike": {"n_sigma": 5.0}}, rules=[rule])
+    assert pol.params("spike", "S0", "v0", {"n_sigma": 5.0})["n_sigma"] == 7.5
+    assert pol.params("spike", "S7", "v0", {"n_sigma": 5.0})["n_sigma"] == 4.0
 
 
-# --- rules a model wrote are held to the direction of their evidence ---------
-
-def _distilled(action, scope, params):
+def _distilled(action, scope, params) -> KnowledgeItem:
     return make_item(kind="rule", statement="s", scope=scope, action=action, rationale="",
                      author="technician", session_id="s1", detector_params=params,
                      origin="distilled")
 
 
-def test_distilled_suppress_rule_cannot_loosen_what_calibration_tightened(tmp_path):
+def test_a_model_written_suppress_rule_cannot_loosen_what_calibration_tightened(tmp_path):
     mem = MemoryStore(tmp_path / "m.sqlite")
-    for i in range(6):   # calibration: flatline on S1/ph rejected -> min_run 6 -> 12
-        mem.record(_decided(_event(eid=f"f{i}", sensor="S1", variable="ph", detector="flatline"),
-                            "rejected", "jeff"), f"s{i}", "human")
+    for i in range(6):   # calibration: stuck-sensor check on S1/ph 6 -> 12 hours
+        _answer(mem, "normal", pid=f"f{i}", detector="flatline", variable="ph")
     rule = _distilled("suppress", {"detector": "flatline", "sensor_id": "S1", "variable": "ph"},
                       {"min_run": 8})
     pol = mem.build_policy({"flatline": {"min_run": 6}}, rules=[rule])
     assert pol.params("flatline", "S1", "ph", {"min_run": 6})["min_run"] == 12
 
 
-def test_distilled_rule_params_need_a_whole_series_scope(tmp_path):
+def test_a_model_written_threshold_needs_a_whole_series_scope(tmp_path):
     mem = MemoryStore(tmp_path / "m.sqlite")
     rule = _distilled("suppress", {"detector": "flatline", "sensor_id": "S1", "variable": "ph",
                                    "value_min": 8.2, "value_max": 8.4}, {"min_run": 20})
     pol = mem.build_policy({"flatline": {"min_run": 6}}, rules=[rule])
     assert pol.params("flatline", "S1", "ph", {"min_run": 6})["min_run"] == 6
+
+
+def test_differently_worded_rules_with_the_same_behaviour_merge(tmp_path):
+    kb = KnowledgeBase(tmp_path)
+    for i, text in enumerate(["Spikes at S1 are fine.", "S1 spike flags are false alarms."]):
+        kb.add(make_item(kind="rule", statement=text, scope={"detector": "spike", "sensor_id": "S1"},
+                         action="suppress", rationale="", author="alice", session_id=f"s{i}"))
+    items = kb.load().items
+    assert len(items) == 1 and items[0].n_supporting == 2
+
+
+# --- rule-writing: direction is checked, not trusted --------------------------
+
+def test_a_rule_pointing_against_the_answers_is_refused():
+    confirmed = [_point(pid=f"c{i}", label="anomaly") for i in range(3)]
+    suppress = make_item(kind="rule", statement="s", scope={"detector": "spike"}, action="suppress",
+                         rationale="", author="a", session_id="s")
+    assert not _consistent(suppress, confirmed)[0]
+    confirm = make_item(kind="rule", statement="s", scope={"detector": "spike"}, action="confirm",
+                        rationale="", author="a", session_id="s")
+    assert _consistent(confirm, confirmed)[0]
+
+
+def test_an_acting_rule_must_match_some_answer_but_advice_need_not():
+    answers = [_point(label="normal")]
+    elsewhere = {"detector": "flatline", "sensor_id": "S9"}
+    for action, ok in (("suppress", False), ("advisory", True)):
+        item = make_item(kind="rule", statement="s", scope=elsewhere, action=action,
+                         rationale="", author="a", session_id="s")
+        assert _consistent(item, answers)[0] is ok
+
+
+class _FakeModel:
+    """Stands in for the API: returns a fixed reply and records the prompt."""
+
+    def __init__(self, reply):
+        self.reply, self.prompts = reply, []
+
+    def complete(self, *, system, user_message):
+        self.prompts.append(user_message)
+        return self.reply
+
+
+def test_rule_writing_keeps_safe_rules_and_reports_refused_ones(tmp_path):
+    answers = [_point(pid=f"n{i}", label="normal", who="technician") for i in range(3)]
+    reply = json.dumps([
+        {"kind": "rule", "statement": "S1 turbidity spikes are false alarms.", "action": "suppress",
+         "scope": {"detector": "spike", "sensor_id": "S1", "variable": "turbidity"}, "rationale": "3 of 3"},
+        {"kind": "rule", "statement": "Everything is fine.", "action": "suppress", "scope": {},
+         "rationale": "no scope"},
+        {"kind": "rule", "statement": "Bad key.", "action": "suppress",
+         "scope": {"detector": "spike", "colour": "red"}, "rationale": ""},
+    ])
+    model = _FakeModel(reply)
+    kb = KnowledgeBase(tmp_path)
+    out = distill_points(answers, model, kb, "s1",
+                         history=[{"detector": "spike", "sensor": "S1", "variable": "turbidity",
+                                   "confirmed": 0, "rejected": 7}])
+    assert out["n_items"] == 1 and len(out["rejected"]) == 2
+    item = kb.load().items[0]
+    assert item.origin == "distilled" and item.author == "technician"
+    assert "prior_history" in model.prompts[0], "earlier sessions must reach the model"
+
+
+def test_history_digest_covers_earlier_sessions_only(tmp_path):
+    mem = MemoryStore(tmp_path / "m.sqlite")
+    for i in range(3):
+        _answer(mem, "normal", pid=f"old{i}", session="earlier")
+    now = _answer(mem, "anomaly", pid="new", session="now")
+    digest = mem.history_digest([now], exclude_session="now")
+    assert digest == [{"detector": "spike", "sensor": "S1", "variable": "turbidity",
+                       "confirmed": 0, "rejected": 3, "n_sessions": 1,
+                       "reviewers": ["alice"], "example_reasons": ["because"]}]
+
+
+# --- past answers steer new readings ------------------------------------------
+
+def test_past_answers_steer_similar_new_readings_in_a_new_dataset(tmp_path):
+    mem = MemoryStore(tmp_path / "m.sqlite")
+    for i in range(8):   # last year: modest spikes here were all false alarms
+        _answer(mem, "normal", pid=f"old{i}", z=7.0 + 0.1 * i)
+    similar = _point(pid="new-similar", z=7.3, conf=0.6)
+    different = _point(pid="new-different", z=40.0, run=12, month=12, conf=0.6)
+    propagate_labels([similar, different], examples=mem.labeled_examples())
+    assert similar.confidence < 0.5, "close past answers should have flipped this call"
+    assert similar.confidence < different.confidence
+    assert similar.label is None, "past answers inform; they never decide on their own"

@@ -1,8 +1,8 @@
 """validate_ranges -- physical plausibility and sentinel-code screening.
 
-Turns two defect families into explicit NaNs so downstream imputation can fill
-them: sentinel error codes (-999, 9999, ...) that were never converted, and
-physically impossible values (negative concentrations, out-of-range readings).
+Marks two kinds of fault and sets the reading aside: logger error codes
+(-9999, 7999, ...) that were never converted, and physically impossible values
+(negative turbidity, pH 90).
 
 This is the cheapest, highest-precision cleaning step: it uses only per-variable
 prior knowledge (valid ranges, known error codes), so it should run early. It
@@ -24,14 +24,13 @@ def validate_ranges(
     """Flag sentinel codes and out-of-range values; optionally NaN them.
 
     Args:
-        drop_to_nan: if True, replace offending values with NaN (leaving repair
-            to the imputation tool). If False, only set flags.
+        drop_to_nan: if True, replace offending values with NaN (the original
+            is kept in `value_original`). If False, only set flags.
         tol: fractional tolerance on the valid range, so values a hair outside a
-            hard bound (e.g. humidity 100.4%) are treated as saturation, not
-            error. Applied as range widened by tol * span.
+            hard bound are not treated as faults. Applied as range widened by
+            tol * span.
 
-    Uses `signals.VALID_RANGES` as the physical prior and `defects.SENTINEL_CODES`
-    as the known logger error codes.
+    Uses the active domain's `VALID_RANGES` and `SENTINEL_CODES` (domain.py).
     """
     df = session.frame
     session.preserve_original()

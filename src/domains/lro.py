@@ -55,8 +55,6 @@ DETECTION_LIMITS = {
 # Campbell Scientific loggers: -9999 for no reading, +/-7999 for over-range.
 SENTINEL_CODES = (-9999.0, 7999.0, -7999.0)
 
-CONSISTENCY_RULES = ()
-
 # Upstream to downstream on the main stem, then the tributary.
 LRO_SITES = (
     {"site": "FranklinBasin", "name": "Logan River at Franklin Basin", "position": "headwaters"},

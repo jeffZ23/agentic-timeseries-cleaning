@@ -1,30 +1,21 @@
 """Hydrology domain priors: river gauge networks.
 
-What a hydrologist knows before seeing any data. Mirrors the structure of the
-air-quality domain so the cleaning tools are unchanged, but the physics is
-different in ways that matter for anomaly detection:
+What a hydrologist knows before seeing any data, for USGS gauges on the
+Illinois River. Two facts shape anomaly detection here:
 
-  * A river network is *longitudinal*, not spatial-diffuse, and gauges far
-    apart on a river with tributaries between them often share little signal.
-    Measured on the 2024 Illinois River record, day-scale changes at each gauge
-    track the peer median closely only for water temperature (r 0.65-0.77);
-    for stage, turbidity, conductance and dissolved oxygen agreement is
-    0.03-0.37, because local tributary inflow dominates. Cross-station evidence
-    is therefore gated on measured agreement (review/peers.py) rather than
-    assumed, as it safely can be in an air-quality network where every sensor
-    sees the same airshed.
-  * Storm events are the hydrological equivalent of pollution episodes: a real
-    discharge peak looks exactly like a spike and must be preserved. Turbidity
-    rises with discharge during storms, which is corroborating evidence that an
-    excursion is genuine.
-  * Dissolved oxygen is bounded above by temperature-dependent saturation --
-    cold water holds more oxygen. A DO reading far above saturation is
-    physically impossible regardless of how plausible it looks alone.
+  * A river network is *longitudinal*: gauges far apart, with tributaries
+    joining between them, often share little signal. On the 2024 record,
+    day-scale changes track the other gauges closely only for water
+    temperature (r 0.65-0.77); for stage, turbidity, conductance and dissolved
+    oxygen agreement is 0.03-0.37, because local inflow dominates. Evidence
+    from other stations is therefore gated on measured agreement
+    (review/peers.py), never assumed.
+  * A real storm peak looks exactly like a spike and must be preserved, so a
+    sustained rise that other stations share is treated as an event, not a
+    fault.
 """
 
 from __future__ import annotations
-
-import math
 
 # USGS parameter codes -> the names used throughout the project.
 USGS_PARAMETERS = {
@@ -37,7 +28,7 @@ USGS_PARAMETERS = {
     "00400": "ph",
 }
 
-# Channels that carry the water-quality signal (the analogue of pollutants).
+# Channels that carry the water-quality signal.
 PRIMARY_VARS = [
     "discharge",
     "gage_height",
@@ -97,52 +88,4 @@ ILLINOIS_RIVER_NETWORK = (
     {"site_no": "05558300", "name": "Illinois R at Henry",       "river_km": 96.0,  "lat": 41.1073, "lon": -89.3573},
     {"site_no": "05559900", "name": "Illinois R at Peoria",      "river_km": 148.0, "lat": 40.7250, "lon": -89.5920},
     {"site_no": "05586300", "name": "Illinois R at Florence",    "river_km": 320.0, "lat": 39.6328, "lon": -90.6032},
-)
-
-# Nominal flood-wave celerity, km/h. NOT used to align peers: tested against the
-# 2024 record it predicted 27 h Seneca->Henry (observed stage lag ~24 h) but the
-# longer reaches show no reliable lagged signal at all, so shifting by it would
-# replace one misalignment with another. Kept for reference only.
-WAVE_CELERITY_KMH = 3.5
-
-
-def travel_time_hours(km_upstream: float, km_downstream: float) -> float:
-    """Hours for a flow signal to travel between two points on the channel."""
-    return abs(km_downstream - km_upstream) / WAVE_CELERITY_KMH
-
-
-def do_saturation_mgl(temp_c: float, elevation_m: float = 150.0) -> float:
-    """Dissolved-oxygen saturation concentration (Benson & Krause).
-
-    The physical ceiling on DO at a given water temperature. A reading well
-    above this cannot be real, which catches faults that sit comfortably inside
-    the nominal valid range -- 14 mg/L is unremarkable in winter and impossible
-    in August.
-    """
-    t = max(-0.5, min(40.0, float(temp_c))) + 273.15
-    ln_c = (
-        -139.34411
-        + 1.575701e5 / t
-        - 6.642308e7 / t**2
-        + 1.243800e10 / t**3
-        - 8.621949e11 / t**4
-    )
-    c = math.exp(ln_c)
-    # Altitude correction: less atmospheric pressure, less dissolved oxygen.
-    return c * math.exp(-elevation_m / 8400.0)
-
-
-# Cross-channel constraints, checked by the consistency detector. Each returns
-# True when the pair is physically consistent.
-def _do_within_saturation(do: float, temp: float) -> bool:
-    return do <= do_saturation_mgl(temp) * 1.35  # allow real supersaturation
-
-
-CONSISTENCY_RULES = (
-    {
-        "name": "do_below_saturation",
-        "variables": ("dissolved_oxygen", "water_temp"),
-        "check": _do_within_saturation,
-        "message": "dissolved oxygen exceeds temperature-dependent saturation",
-    },
 )

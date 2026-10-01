@@ -16,9 +16,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-# These golden sets are air-quality panels (pm25, sentinel -999); pin the
-# domain so they do not silently run against the hydrology defaults.
-os.environ.setdefault("ENVCLEAN_DOMAIN", "air_quality")
+# Pin the domain so range checks and error codes are the Logan River ones
+# (turbidity 0-4000 NTU, logger code -9999), whatever the shell has set.
+os.environ["ENVCLEAN_DOMAIN"] = "lro"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tools.session import CleaningSession  # noqa: E402
@@ -27,7 +27,7 @@ SENSORS = ["S1", "S2", "S3", "S4"]
 HOURS = 24 * 10
 
 
-def smooth_panel(variable: str = "pm25", base: float = 12.0, seed: int = 0, hours: int = HOURS) -> pd.DataFrame:
+def smooth_panel(variable: str = "turbidity", base: float = 12.0, seed: int = 0, hours: int = HOURS) -> pd.DataFrame:
     """Four sensors sharing one diurnal signal, plus tiny independent noise.
 
     Deterministic and gentle on purpose: the only excursions that exist are the
@@ -46,7 +46,6 @@ def smooth_panel(variable: str = "pm25", base: float = 12.0, seed: int = 0, hour
                 {
                     "timestamp": t,
                     "sensor_id": s,
-                    "site_type": "urban",
                     "variable": variable,
                     "value": values,
                 }

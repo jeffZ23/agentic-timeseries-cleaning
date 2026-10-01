@@ -2,7 +2,7 @@
 
 Handles the row/temporal defect families: timestamp jitter, out-of-order
 records, duplicate rows, and DST artifacts. Everything here is deterministic
-and must run before value-level tools, because outlier/drift/imputation logic
+and must run before value-level tools, because outlier and drift logic
 all assume a regular, deduplicated, sorted grid.
 
 Method: snap each timestamp to the nearest grid point at the target frequency,
@@ -29,7 +29,7 @@ def standardize_timeline(session: CleaningSession, freq: str = "h") -> dict:
     and the DST fall-back double-hour into exact-key duplicates, which the
     aggregation step then resolves in one pass. Reindexing onto the full grid
     makes every missing hour (including the DST spring-forward gap and sensor
-    outages) an explicit NaN row, which is what the imputation tool expects.
+    outages) an explicit NaN row, so a gap is visible rather than silently skipped.
     """
     df = session.frame.copy()
     n_before = len(df)

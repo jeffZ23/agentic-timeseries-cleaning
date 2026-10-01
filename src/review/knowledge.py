@@ -1,30 +1,23 @@
-"""The knowledge base: what the system has learned from domain experts.
+"""The knowledge base: lessons written down from analysts' answers.
 
-This is the part that makes the loop worth closing. A fixed pipeline processes
-every dataset with the same assumptions forever. Here, each review session
-converts an expert's reasoning into durable, reusable knowledge, so the next run
-starts smarter and stops asking questions that have already been settled.
+Each item is a rule with an explicit scope -- which check, station,
+measurement, months, value range or stretch length it covers -- and an action
+for future flags it matches: treat as a fault ("confirm"), dismiss the flag
+("suppress"), or context only ("advisory"). Rules are written by a person, or
+by a model from the answers (review/distill.py), and say which.
 
-Two kinds of knowledge, deliberately separated:
+How a rule acts is deliberately graded:
 
-  rules        general patterns that generalise beyond one sensor, e.g.
-               "network-wide PM2.5 elevation in early July is fireworks"
-  sensor notes facts about one instrument, e.g. "BKG001 reads low after its
-               October recalibration"
-
-Two ways knowledge is applied, also deliberately separated:
-
-  deterministic  a rule whose scope matches an event auto-resolves it, with no
-                 model in the path. This is what makes the system auditable: an
-                 agency can point at the exact rule, the expert who justified
-                 it, and the session it came from.
-  advisory       knowledge that needs judgement is rendered into the triage
-                 prompt as context, influencing the LLM's explanation and
-                 confidence without silently overriding anything.
+  high confidence   settles a matching reading outright, with no model in the
+                    path -- an auditor can point at the exact rule, the people
+                    who upheld it and the sessions it came from
+  medium            only leans the decision; it has not been upheld by enough
+                    independent people to act alone
+  parameters        a rule may also set a check's threshold for a whole series,
+                    changing what gets flagged in the first place
 
 Storage is one markdown file per item with YAML frontmatter: human-readable,
-diffable, and reviewable in a pull request. A binary or opaque store would
-undercut the entire auditability argument.
+diffable, and reviewable in a pull request.
 """
 
 from __future__ import annotations
@@ -36,7 +29,6 @@ from pathlib import Path
 
 import yaml
 
-from review.candidates import AnomalyEvent
 
 DEFAULT_KNOWLEDGE_DIR = Path("knowledge")
 
@@ -70,47 +62,16 @@ class KnowledgeItem:
     # evidence (see MemoryStore.build_policy).
     origin: str = ""
 
-    def matches(self, event: AnomalyEvent) -> bool:
-        """Does this item apply to the given event?
-
-        Matching is intentionally simple and explicit -- equality on a few named
-        fields plus an optional month window. An expert (or auditor) must be able
-        to read a rule and predict exactly which events it will touch; anything
-        cleverer would trade away the property that makes this usable in a
-        regulated setting.
-        """
-        s = self.scope
-        if not s:
-            return False
-        if "sensor_id" in s and s["sensor_id"] != event.sensor_id:
-            return False
-        if "variable" in s and s["variable"] != event.variable:
-            return False
-        if "detector" in s and s["detector"] != event.detector:
-            return False
-        if "months" in s:
-            try:
-                month = int(event.start[5:7])
-            except (ValueError, IndexError):
-                return False
-            if month not in list(s["months"]):
-                return False
-        if "min_points" in s and event.n_points < int(s["min_points"]):
-            return False
-        if "network_elevated_min" in s:
-            frac = event.evidence.get("network_elevated_fraction")
-            if frac is None or frac < float(s["network_elevated_min"]):
-                return False
-        return True
-
-    def matches_point(self, point) -> bool:
+    def matches(self, point) -> bool:
         """Does this item apply to one flagged reading (an `AnomalyPoint`)?
 
-        The same explicit matching as for events, plus conditions a reading
-        makes possible: its value (`value_min`, `value_max`) and the length of
-        the stretch it belongs to (`min_run_length`, `max_run_length`). That is
-        what lets a lesson like "water at 0 C in winter is ice, not a stuck
-        sensor" be written down exactly, where a threshold could not express it.
+        Matching is explicit -- equality on station, measurement and check, a
+        month list -- so anyone can read a rule and predict exactly which
+        readings it touches -- plus conditions on the reading's value
+        (`value_min`, `value_max`) and the length of the stretch it belongs to
+        (`min_run_length`, `max_run_length`). That is what lets a lesson like
+        "water at 0 C in winter is ice, not a stuck sensor" be written down
+        exactly, where a threshold could not express it.
         """
         s = self.scope
         if not s or "network_elevated_min" in s:
@@ -294,42 +255,12 @@ class KnowledgeBase:
 
     # -- application ---------------------------------------------------------
 
-    def apply(self, events: list[AnomalyEvent]) -> dict:
-        """Resolve events that settled knowledge already answers.
-
-        Runs *before* the expert sees the queue, so their time goes to genuinely
-        open questions. Only `high`-confidence rules are allowed to auto-resolve;
-        weaker knowledge stays advisory, because silently acting on a shaky rule
-        is exactly how an automated pipeline drifts away from reality.
-        """
-        applied: list[dict] = []
-        now = _dt.datetime.now().isoformat(timespec="seconds")
-
-        for event in events:
-            if event.is_settled:
-                continue
-            for item in self.items:
-                if item.action == "advisory" or item.confidence != "high":
-                    continue
-                if not item.matches(event):
-                    continue
-                event.human_verdict = (
-                    "rejected" if item.action == "suppress" else "confirmed"
-                )
-                event.human_reason = f"[auto] {item.statement}"
-                event.reviewed_by = f"knowledge:{item.id}"
-                event.reviewed_at = now
-                applied.append({"event_id": event.id, "rule_id": item.id})
-                break
-
-        return {"n_auto_resolved": len(applied), "applied": applied}
-
     # How far a rule that has not yet earned `high` may move a reading's
     # confidence. Enough to change the decision on a borderline reading, never
     # enough to overrule strong evidence on its own.
     RULE_SHIFT = 0.25
 
-    def apply_to_points(self, points) -> dict:
+    def apply(self, points) -> dict:
         """Apply acting rules to flagged readings, most specific rule first.
 
         A `high` rule settles the reading outright, as for events. A rule still
@@ -349,7 +280,7 @@ class KnowledgeBase:
         for p in points:
             if p.is_labeled:
                 continue
-            item = next((i for i in acting if i.matches_point(p)), None)
+            item = next((i for i in acting if i.matches(p)), None)
             if item is None:
                 continue
             if item.confidence == "high":
@@ -366,23 +297,6 @@ class KnowledgeBase:
                 p.evidence["rule"] = item.id
                 shifted += 1
         return {"n_settled": settled, "n_shifted": shifted}
-
-    def advisory_context(self, max_items: int = 20) -> str:
-        """Render knowledge as prompt context for the triage model."""
-        if not self.items:
-            return ""
-        lines = []
-        for item in self.items[:max_items]:
-            scope = ", ".join(f"{k}={v}" for k, v in item.scope.items()) or "general"
-            lines.append(
-                f"- ({item.confidence} confidence, upheld {item.n_supporting}x) "
-                f"{item.statement}  [scope: {scope}]"
-            )
-        return (
-            "Domain knowledge previously established by human experts at this "
-            "agency. Treat it as authoritative context, but say so explicitly if "
-            "the current evidence contradicts it:\n" + "\n".join(lines)
-        )
 
     def summary(self) -> dict:
         return {

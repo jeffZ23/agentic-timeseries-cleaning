@@ -201,10 +201,10 @@ def main() -> None:
     val, val_truth = load_split(data, "validation")
     analyst = TechnicianReviewer(learn_truth)
 
-    from review.distill import DISTILL_POINTS_SYSTEM
+    from review.distill import DISTILL_SYSTEM
     log: dict = {
         "config": {**vars(args), "started": _dt.datetime.now().isoformat(timespec="seconds"),
-                   "distill_prompt": None if args.no_llm else DISTILL_POINTS_SYSTEM},
+                   "distill_prompt": None if args.no_llm else DISTILL_SYSTEM},
         "rounds": [],
     }
 
@@ -271,7 +271,7 @@ def main() -> None:
         log["test"] = final_test(data, memory, knowledge, args.prior_weight)
         save()
 
-    if provider is not None and hasattr(provider, "usage_totals"):
+    if provider is not None:
         log["llm_usage"] = provider.usage_totals
         save()
         print(f"\nLLM usage: {provider.usage_totals}")

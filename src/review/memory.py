@@ -1,35 +1,27 @@
-"""Three-tier memory that feeds expert judgement back into detection.
+"""Memory: how analysts' answers change what the system does next time.
 
-The knowledge base of distilled rules is one kind of memory, but on its own it
-only acts *after* detection, as a filter over what the detectors already
-flagged. Expert judgement should also change what gets flagged in the first
-place, and how it gets repaired. That needs two more tiers, both deterministic:
+Three tiers, from most literal to most general:
 
-  episodic     every decision a person made, verbatim, in an append-only
-               ledger. Exact recall: the same anomaly is never asked twice.
-               This is also the audit record -- who decided what, and when --
-               with no model in the path.
+  episodic     every answer a person gave, verbatim, in an append-only ledger
+               with the evidence the reading carried. Exact recall (the same
+               reading is never asked about twice) and the audit record of who
+               decided what, and when.
 
-  calibration  per (detector, sensor, variable): how often experts confirmed
-               vs rejected that detector's findings there. Derived from the
-               ledger. If analysts keep rejecting spike flags on one sensor,
-               the spike detector becomes stricter *on that sensor*, before it
-               flags anything. This is how "similar mistakes won't happen".
+  calibration  per (check, station, measurement): how often people confirmed
+               or turned down that check's flags. If they keep turning down
+               spike flags at one station, the spike check becomes stricter
+               there before it flags anything.
 
-  semantic     the distilled rules (review/knowledge.py). Generalise to new
-               events matching a pattern; may also carry detector parameter
-               overrides or a known correction.
+  rules        written-up lessons (review/knowledge.py), by a person or by a
+               model from the answers (review/distill.py).
 
-The three tiers produce one `DetectorPolicy`, which the detection tools consult
-per series. The agent never sees the policy and does not need to: memory shapes
-the tools' behaviour underneath the orchestration layer, so a run with memory
-and a run without it call the same tools with the same arguments.
+Calibration and rule parameters combine into one `DetectorPolicy` that the
+detection tools consult per series; the stored evidence lets new readings be
+compared with answered ones (review/points.py, `propagate_labels`).
 
-Storage is SQLite. Several analysts at an agency will write to this at once,
-conflicts between reviewers must be queryable, and a single-file database is
-still something an auditor can open. Every adjustment the policy makes is
-recorded as a human-readable note so the run report can say exactly why a
-threshold moved.
+Storage is SQLite: several analysts may write at once, disagreements between
+reviewers must be queryable, and a single-file database is something an auditor
+can open. Every threshold the policy moves is recorded with the reason.
 """
 
 from __future__ import annotations
@@ -40,8 +32,6 @@ import sqlite3
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-
-from review.candidates import AnomalyEvent
 
 DEFAULT_DB = Path("knowledge/memory.sqlite")
 
@@ -82,7 +72,7 @@ CREATE INDEX IF NOT EXISTS ix_decisions_series ON decisions(detector, sensor_id,
 
 @dataclass
 class Recall:
-    """Result of looking an event up in the ledger."""
+    """Result of looking a reading up in the ledger."""
 
     verdict: str | None          # "confirmed" | "rejected" | None
     reviewer: str = ""
@@ -100,7 +90,6 @@ _PARAM_BOUNDS = {
     ("spike", "n_sigma"): (3.5, 10.0),
     ("flatline", "min_run"): (4, 48),
     ("drift", "min_offset"): (1.0, 12.0),
-    ("noise_burst", "ratio"): (2.0, 6.0),
 }
 
 # Evidence stored with each point decision: the similarity features plus the
@@ -141,8 +130,6 @@ def _adjust(detector: str, base: dict, counts: dict) -> dict:
         adj["min_run"] = int(base["min_run"] * 2)
     elif detector == "drift" and "min_offset" in base:
         adj["min_offset"] = base["min_offset"] * 2.0
-    elif detector == "noise_burst" and "ratio" in base:
-        adj["ratio"] = base["ratio"] * 1.5
     for param, value in list(adj.items()):
         lo, hi = _PARAM_BOUNDS.get((detector, param), (value, value))
         adj[param] = type(base[param])(min(hi, max(lo, value)))
@@ -244,26 +231,6 @@ class MemoryStore:
 
     # -- episodic: record and recall ------------------------------------------
 
-    def record(self, event: AnomalyEvent, session_id: str, source: str) -> None:
-        """Append one decision. Never updates -- the ledger is history."""
-        if event.human_verdict not in ("confirmed", "rejected"):
-            return
-        self._conn.execute(
-            """INSERT INTO decisions
-               (event_id, session_id, reviewer, verdict, reason, detector,
-                sensor_id, variable, start_ts, end_ts, n_points, confidence,
-                source, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                event.id, session_id, event.reviewed_by, event.human_verdict,
-                event.human_reason, event.detector, event.sensor_id,
-                event.variable, event.start, event.end, event.n_points,
-                event.confidence, source,
-                _dt.datetime.now().isoformat(timespec="seconds"),
-            ),
-        )
-        self._conn.commit()
-
     def record_point(self, point, session_id: str, source: str) -> None:
         """Append one point-level label.
 
@@ -336,7 +303,7 @@ class MemoryStore:
         self._conn.commit()
 
     def recall(self, event_id: str) -> Recall:
-        """What was previously decided about exactly this event, if anything.
+        """What was previously decided about exactly this reading, if anything.
 
         Only primary decisions count. If reviewers disagreed the recall is
         marked as a conflict and the caller must not auto-apply it: a
@@ -363,29 +330,6 @@ class MemoryStore:
             source=latest[4],
         )
 
-    def apply_recall(self, events: list[AnomalyEvent]) -> dict:
-        """Settle events the ledger already answers. Runs before any model."""
-        settled = conflicts = 0
-        for e in events:
-            if e.is_settled:
-                continue
-            r = self.recall(e.id)
-            if r.conflict:
-                conflicts += 1
-                e.explanation = (
-                    f"[previous reviewers disagreed on this exact event; "
-                    f"latest: {r.reviewer}] " + (e.explanation or "")
-                )
-                continue
-            if r.verdict is None:
-                continue
-            e.human_verdict = r.verdict
-            e.human_reason = f"[recalled] {r.reason}"
-            e.reviewed_by = f"ledger:{r.reviewer}"
-            e.reviewed_at = r.decided_at
-            settled += 1
-        return {"n_recalled": settled, "n_conflicts": conflicts}
-
     # -- calibration: derived from the ledger ----------------------------------
 
     def calibration(self) -> dict[tuple[str, str, str], dict]:
@@ -403,19 +347,19 @@ class MemoryStore:
         return out
 
     def history_digest(
-        self, events: list[AnomalyEvent], exclude_session: str = "", max_reasons: int = 3
+        self, points, exclude_session: str = "", max_reasons: int = 3
     ) -> list[dict]:
-        """What earlier sessions decided about the series touched by `events`.
+        """What earlier sessions decided about the series touched by `points`.
 
-        Distillation otherwise sees only one session's slice of evidence and
+        Rule-writing otherwise sees only one session's slice of evidence and
         cannot notice that a pattern has recurred across months. This returns,
-        per (detector, sensor, variable) present in `events`, the prior
+        per (detector, sensor, variable) present in `points`, the prior
         confirmed/rejected counts, how many sessions and reviewers they span,
         and a few distinct reasons -- compact enough to ride in the same prompt.
         Only primary decisions count, and the current session is excluded so
         evidence is never counted twice.
         """
-        keys = sorted({(e.detector, e.sensor_id, e.variable) for e in events})
+        keys = sorted({(p.detector, p.sensor_id, p.variable) for p in points})
         out: list[dict] = []
         for detector, sensor, variable in keys:
             rows = self._conn.execute(
