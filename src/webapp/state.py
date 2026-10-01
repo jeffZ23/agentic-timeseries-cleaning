@@ -225,8 +225,69 @@ class AppState:
                     self.memory.record_point(mate, self.session_id, source="stretch")
                 applied += 1
 
-        # Each label immediately re-scores similar unlabelled points, so the
-        # next question the analyst is asked is better than the last.
+        return {"ok": True, "applied_to_stretch": applied, **self._after_answer()}
+
+    def label_range(self, point_id: str, start: str, end: str, reason: str,
+                    view_start: str = "", view_end: str = "") -> dict:
+        """Answer a stretch in two parts: marked readings are errors, the rest fine.
+
+        For a stretch that is only partly wrong -- a sensor fouling partway
+        through, a storm with one glitch on top -- the analyst marks the faulty
+        hours on the chart. That is two judgements ("these are errors", "these
+        are fine"), so it counts as two votes, not one per reading: one reading
+        on each side is recorded as a direct answer (the reading they were
+        asked about stands for its own side) and the rest as covered by those
+        answers, exactly like a stretch answer. Readings someone already
+        decided keep their answer, and readings outside the chart the analyst
+        saw (`view_start` to `view_end`) stay undecided. Times are
+        "YYYY-MM-DD HH:MM".
+        """
+        target = next((p for p in self.points if p.id == point_id), None)
+        if target is None:
+            return {"ok": False, "error": "unknown point"}
+        run = self.stretch_of(target)
+        if len(run) < 2:
+            return {"ok": False, "error": "this reading is not part of a stretch"}
+
+        def marked(p) -> bool:
+            return start <= p.timestamp[:16] <= end
+
+        def seen(p) -> bool:
+            ts = p.timestamp[:16]
+            return (not view_start or ts >= view_start) and (not view_end or ts <= view_end)
+
+        open_ = [p for p in run if seen(p) and (p is target or not p.is_labeled)]
+        bad = [p for p in open_ if marked(p)]
+        fine = [p for p in open_ if not marked(p)]
+        if not bad:
+            return {"ok": False, "error": "no readings of this stretch are inside the marked range"}
+
+        def representative(side):
+            if not side:
+                return None
+            return target if target in side else side[len(side) // 2]
+
+        direct = {id(representative(bad)), id(representative(fine))}
+        now = _dt.datetime.now().isoformat(timespec="seconds")
+        note = f"[marked {start[5:]} to {end[5:]} as errors] {reason}".strip()
+        for p in open_:
+            is_direct = id(p) in direct
+            p.label = "anomaly" if marked(p) else "normal"
+            p.label_reason = reason if is_direct else note
+            p.labeled_by = self.reviewer
+            p.labeled_at = now
+            p.label_source = "human" if is_direct else "stretch"
+            if self.memory is not None:
+                self.memory.record_point(p, self.session_id,
+                                         source="human" if is_direct else "stretch")
+        return {"ok": True, "n_errors": len(bad), "n_fine": len(fine), **self._after_answer()}
+
+    def _after_answer(self) -> dict:
+        """Re-score similar readings and refill the queue after any answer.
+
+        Each answer immediately re-scores similar unlabelled readings, so the
+        next question the analyst is asked is better than the last.
+        """
         prop = propagate_labels(
             self.points,
             examples=self.memory.labeled_examples() if self.memory is not None else None,
@@ -237,10 +298,7 @@ class AppState:
             for p in select_active_batch(self.points, budget=30):
                 if p.id not in seen:
                     self.queue.append(p)
-
         return {
-            "ok": True,
-            "applied_to_stretch": applied,
             "propagated": prop.get("n_updated", 0),
             "labeled": sum(1 for p in self.points if p.is_human_labeled),
             "remaining": len(self.queue),

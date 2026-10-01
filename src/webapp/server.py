@@ -247,6 +247,13 @@ class Handler(BaseHTTPRequestHandler):
                         body.get("id", ""), body.get("label", ""),
                         body.get("reason", ""), scope=scope))
 
+            if u.path == "/api/label_range":
+                with STATE.lock:
+                    return self._send(STATE.label_range(
+                        body.get("id", ""), body.get("start", ""), body.get("end", ""),
+                        body.get("reason", ""), body.get("view_start", ""),
+                        body.get("view_end", "")))
+
             if u.path == "/api/learn_rules":
                 return self._send(STATE.write_rules())
 

@@ -212,3 +212,10 @@ svg.chart:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2p
 .origin { font-size: 11px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--line-strong);
   color: var(--text-secondary); margin-right: 6px; white-space: nowrap; }
 .origin.model { background: var(--accent-soft); }
+
+/* ---------- marking the faulty part of a stretch ---------- */
+svg.chart .mark { fill: var(--critical); fill-opacity: .14; stroke: var(--critical);
+  stroke-width: 1.5; stroke-dasharray: 5 3; }
+.mark-ui { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line-strong); }
+.mark-result { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mark-result p { flex-basis: 100%; margin: 0; }

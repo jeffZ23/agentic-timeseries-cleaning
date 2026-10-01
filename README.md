@@ -54,7 +54,7 @@ Four numbered steps, in plain language for an analyst who is not a programmer:
 |---|---|
 | **1 · The data** | Which stations, what they measure, how complete the record is |
 | **2 · Find problems** | Runs the checks and reports what each found. Nothing is changed yet |
-| **3 · Review findings** | One reading at a time with its evidence and an interactive chart; confirm or turn it down |
+| **3 · Review findings** | One reading at a time with its evidence and an interactive chart; confirm or turn it down. When a reading is part of a flagged stretch, the answer can cover the whole stretch, or the analyst can drag across the chart to mark just the faulty part |
 | **4 · What it learned** | Every decision and who made it, how each check was retuned, and the rules |
 
 **Two versions**, chosen at start-up. Both learn from every answer. With
@@ -113,7 +113,7 @@ mostly water at freezing in winter; spikes 0.4%). `python src/compare_usgs.py`.
 | Way of learning | What an answer does | Guard |
 |---|---|---|
 | Check sensitivity | When people mostly turn down a check's flags (at least 5 answers), that check tightens one step there | Only ever tightens; broader scopes need more answers from more stations |
-| Similar past answers | Each new flag's confidence becomes a vote of the closest answered flags (same check and measurement) | Informs, never decides; a stretch answer counts once |
+| Similar past answers | Each new flag's confidence becomes a vote of the closest answered flags (same check and measurement) | Informs, never decides; a stretch answer counts once, a marked stretch twice (its faulty and its fine part) |
 | Rules (optional, Claude) | The answers and reasons are written up as rules with an explicit scope and action | A rule acts alone only after 2+ people uphold it in 3+ sessions; until then it leans a decision by 0.25. A model-written rule may move a check only the way its evidence points |
 
 ## Layout
@@ -137,7 +137,7 @@ src/
   experiment_lro.py                the development cycle (learn, validate, test once)
   summarize_lro.py, plot_lro.py    results table with spread and cost; learning curves
   hydro_fetch.py, compare_usgs.py  USGS data and the comparison with USGS codes
-tests/                   29 tests: checks, learning guarantees, the end-to-end scan
+tests/                   32 tests: checks, learning guarantees, the end-to-end scan, app answers
 ```
 
 Data and run outputs (`data_*`, `runs/`, `knowledge_*`) are not in git.

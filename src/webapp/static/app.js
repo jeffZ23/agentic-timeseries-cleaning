@@ -292,13 +292,18 @@ function card(p) {
     </div>
 
     <figure>
-      <figcaption>Three days either side of the reading you are deciding on. Move your pointer over the chart (or click it and use ← →) to read exact values.</figcaption>
+      <figcaption>Three days either side of the reading you are deciding on. Move your pointer over the chart (or click it and use ← →) to read exact values${p.stretch && p.stretch.run_length > 1 ? '; drag across it to mark part of the stretch' : ''}.</figcaption>
       <div class="chartwrap">${chart(p)}<div class="tip" role="status" aria-live="polite"></div></div>
       ${legend(p)}
     </figure>
 
     ${stretchChoice(p)}
     <textarea id="why-${p.id}" placeholder="Why? For example: 'gauge was serviced that week', 'storm on the 12th', 'sensor fouled by algae'. What you write here is kept and reused."></textarea>
+    ${p.stretch && p.stretch.run_length > 1 ? `<div class="mark-result" id="mark-result-${p.id}" style="display:none">
+      <p class="small" id="mark-text-${p.id}"></p>
+      <button class="action danger" onclick="saveMark('${p.id}')">Save: marked readings are errors, the rest are fine</button>
+      <button class="action" onclick="clearMark('${p.id}')">Clear marking</button>
+    </div>` : ''}
     <div class="decide">
       <button class="action danger"  onclick="decide('${p.id}','anomaly')">Confirm — this is an error</button>
       <button class="action primary" onclick="decide('${p.id}','normal')">Reject — this reading is fine</button>
@@ -324,7 +329,11 @@ function stretchChoice(p) {
     <p>This reading is <strong>1 of ${n}</strong> ${what} (${hours}, bracketed on the chart).${decided}</p>
     <label class="check"><input type="checkbox" id="stretch-${p.id}" checked>
       Apply my answer to all ${n} readings in this stretch</label>
-    <div class="hint">Untick to answer for this one reading only — for example if only part of the stretch looks wrong. The other readings then stay undecided.</div>
+    <div class="hint">Untick to answer for this one reading only. The other readings then stay undecided.</div>
+    <div class="mark-ui">
+      <p class="hint"><strong>Only part of the stretch wrong?</strong> Drag across the chart over the
+        readings that are errors (or click the chart, press Enter, move with ← →, and press Enter again).</p>
+    </div>
   </div>`;
 }
 
@@ -403,12 +412,13 @@ function chart(p) {
          stroke="var(--text-secondary)" stroke-width="1.5"/>` : '').join('');
 
   // The stretch this reading belongs to, bracketed -- what "apply to all"
-  // would cover.
-  let bracket = '';
+  // would cover, and the only part of the chart that can be marked.
+  let bracket = '', ra = null, rb = null;
   const st = p.stretch || {};
   if (st.run_length > 1) {
     const a = s.t.indexOf(st.run_start.slice(0, 16)), b = s.t.indexOf(st.run_end.slice(0, 16));
-    const xa = X(a >= 0 ? a : 0), xb = X(b >= 0 ? b : n - 1), yb = AXIS + 20;
+    ra = a >= 0 ? a : 0; rb = b >= 0 ? b : n - 1;
+    const xa = X(ra), xb = X(rb), yb = AXIS + 20;
     bracket = `<path d="M${xa.toFixed(1)} ${yb - 5} V${yb} H${xb.toFixed(1)} V${yb - 5}"
         fill="none" stroke="var(--text-primary)" stroke-width="1.5"/>
       <text x="${((xa + xb) / 2).toFixed(1)}" y="${yb + 14}" font-size="11" text-anchor="middle"
@@ -426,11 +436,12 @@ function chart(p) {
 
   // Remember this chart's geometry so the crosshair can map a pointer
   // position back to an hour and read the exact values there.
-  CHARTS[p.id] = {p, s, W, P, n, TOP, AXIS, X, Y, fi};
+  CHARTS[p.id] = {p, s, W, P, n, TOP, AXIS, X, Y, fi, ra, rb};
 
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" tabindex="0" data-chart="${p.id}"
       aria-label="Readings around the reading being decided, with other stations for comparison. Move the pointer, or use the left and right arrow keys, to read exact values.">
     ${bands}
+    <rect class="mark" x="0" y="${TOP}" width="0" height="${(AXIS - TOP).toFixed(1)}" style="display:none" pointer-events="none"/>
     <line x1="${P}" y1="${AXIS}" x2="${W - 12}" y2="${AXIS}" stroke="var(--line-strong)"/>
     <path d="${line(s.peers)}" fill="none" stroke="var(--peers)" stroke-width="${s.peers_informative ? 2 : 1.25}" stroke-dasharray="5 4" opacity="${s.peers_informative ? 1 : .55}"/>
     <path d="${line(s.v)}" fill="none" stroke="var(--series-1)" stroke-width="2"/>
@@ -491,20 +502,96 @@ function attachCrosshair(svg) {
     return Math.round((x - g.P) / (g.W - g.P - 12) * (g.n - 1));
   };
 
-  svg.addEventListener('pointermove', e => show(toIndex(e.clientX)));
-  svg.addEventListener('pointerdown', e => show(toIndex(e.clientX)));   // touch: tap to place
-  svg.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') hide(); });
+  // Marking part of a stretch: drag across the chart, or press Enter at one
+  // end, move with the arrow keys, and press Enter at the other. Only the
+  // bracketed stretch can be marked, because only its readings get an answer.
+  const canMark = g.ra !== null;
+  let dragFrom = null, keyFrom = null;
+  const markBetween = (i, j) => {
+    const a = Math.max(Math.min(i, j), g.ra), b = Math.min(Math.max(i, j), g.rb);
+    if (a > b) return false;
+    drawMark(svg.dataset.chart, a, b);
+    return true;
+  };
+
+  svg.addEventListener('pointermove', e => {
+    show(toIndex(e.clientX));
+    if (dragFrom !== null && idx !== dragFrom) markBetween(dragFrom, idx);
+  });
+  svg.addEventListener('pointerdown', e => {                // touch: tap to place
+    show(toIndex(e.clientX));
+    if (canMark) { dragFrom = idx; svg.setPointerCapture(e.pointerId); }
+  });
+  svg.addEventListener('pointerup', () => {
+    if (dragFrom !== null && idx !== dragFrom && !markBetween(dragFrom, idx))
+      flash('Only the bracketed stretch can be marked.');
+    dragFrom = null;
+  });
+  svg.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse' && dragFrom === null) hide(); });
   svg.addEventListener('focus', () => show(idx));
-  svg.addEventListener('blur', hide);
+  svg.addEventListener('blur', () => { keyFrom = null; hide(); });
   svg.addEventListener('keydown', e => {
     const step = e.shiftKey ? 6 : 1;                       // Shift = 6 hours
-    if (e.key === 'ArrowRight') { show(idx + step); e.preventDefault(); }
-    else if (e.key === 'ArrowLeft') { show(idx - step); e.preventDefault(); }
-    else if (e.key === 'Home') { show(0); e.preventDefault(); }
-    else if (e.key === 'End') { show(g.n - 1); e.preventDefault(); }
-    else if (e.key === 'Escape') { hide(); }
+    const move = i => { show(i); if (keyFrom !== null) markBetween(keyFrom, idx); };
+    if (e.key === 'ArrowRight') { move(idx + step); e.preventDefault(); }
+    else if (e.key === 'ArrowLeft') { move(idx - step); e.preventDefault(); }
+    else if (e.key === 'Home') { move(0); e.preventDefault(); }
+    else if (e.key === 'End') { move(g.n - 1); e.preventDefault(); }
+    else if (e.key === 'Enter' && canMark) {
+      e.preventDefault();
+      if (keyFrom === null) { keyFrom = idx; markBetween(idx, idx); }
+      else { keyFrom = null; }
+    }
+    else if (e.key === 'Escape') { keyFrom = null; hide(); }
   });
 }
+
+/* ---------- marking the faulty part of a stretch ---------- */
+const MARKS = {};
+
+function drawMark(id, a, b) {
+  const g = CHARTS[id], svg = $(`svg[data-chart="${id}"]`);
+  const half = (g.W - g.P - 12) / Math.max(1, g.n - 1) / 2;
+  const rect = svg.querySelector('.mark');
+  rect.setAttribute('x', (g.X(a) - half).toFixed(1));
+  rect.setAttribute('width', (g.X(b) - g.X(a) + 2 * half).toFixed(1));
+  rect.style.display = '';
+  // Only the part of the stretch on this chart is answered; any of it beyond
+  // the chart's six days stays undecided rather than being called fine unseen.
+  MARKS[id] = {start: g.s.t[a], end: g.s.t[b], view_start: g.s.t[g.ra], view_end: g.s.t[g.rb]};
+  const total = g.rb - g.ra + 1, rest = total - (b - a + 1);
+  const unseen = (g.p.stretch.run_length || total) - total;
+  $('#mark-text-' + id).innerHTML =
+    `Marked <strong>${g.s.t[a].slice(5)} to ${g.s.t[b].slice(5)}</strong>: ` +
+    `${b - a + 1} of ${total} readings will be saved as <strong>errors</strong>` +
+    (rest ? `, the other ${rest} as <strong>fine</strong>.` : '.') +
+    (unseen > 0 ? ` The ${unseen} readings of this stretch beyond the chart stay undecided.` : '');
+  $('#mark-result-' + id).style.display = '';
+  $(`#card-${id} .decide`).style.display = 'none';
+}
+
+window.clearMark = id => {
+  delete MARKS[id];
+  const rect = $(`svg[data-chart="${id}"] .mark`);
+  if (rect) rect.style.display = 'none';
+  $('#mark-result-' + id).style.display = 'none';
+  $(`#card-${id} .decide`).style.display = '';
+};
+
+window.saveMark = async id => {
+  const m = MARKS[id];
+  if (!m) return;
+  const reason = ($('#why-' + id)?.value || '').trim();
+  const card = $('#card-' + id);
+  if (card) { card.style.opacity = '.45'; card.style.pointerEvents = 'none'; }
+  const r = await post('/api/label_range', {id, reason, ...m});
+  if (!r.ok) { flash('Not saved: ' + (r.error || 'unknown error')); if (card) { card.style.opacity = ''; card.style.pointerEvents = ''; } return; }
+  const parts = [`Saved: ${r.n_errors} reading${r.n_errors === 1 ? '' : 's'} as errors, ${r.n_fine} as fine.`];
+  if (r.propagated) parts.push(`${r.propagated.toLocaleString()} similar readings elsewhere were re-scored.`);
+  flash(parts.join(' '));
+  delete MARKS[id];
+  loadQueue();
+};
 
 window.decide = async (id, label) => {
   const reason = ($('#why-' + id)?.value || '').trim();
