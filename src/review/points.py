@@ -158,14 +158,50 @@ def _network_residual(df: pd.DataFrame, col: str) -> dict[str, pd.DataFrame]:
     return out
 
 
-def _typical_change(series: np.ndarray, hours: int) -> float | None:
-    """How much this series typically changes over `hours` consecutive hours.
+# A stuck stretch is judged against how much the series normally changes over
+# a stretch that long, at the same time of year.
+SEASON_DAYS = 30          # either side of the stretch
+MAX_BASELINE_HOURS = 168  # longest window the baseline is measured over
 
-    The median, across the whole record, of (max - min) within a rolling window
-    of that length. It is measured over the full record rather than locally
-    because a local window around a stuck stretch is dominated by the stuck
-    readings themselves -- which is exactly what made the previous "usual
-    variation" collapse and fall back to the seasonal range (13 C).
+
+def _typical_change(series: np.ndarray, start: int, end: int) -> tuple[float | None, int, str]:
+    """How much this series typically changes over a stretch as long as [start, end).
+
+    The median, over rolling windows of the stretch's length (up to a week), of
+    max - min -- measured within SEASON_DAYS either side of the stretch, with
+    the stretch itself left out. Rivers change far more in some seasons than
+    others: water near freezing barely moves in February and swings every day
+    in summer, so a whole-year figure ("normally changes 7.2 C in 130 hours")
+    made winter ice look like a stuck sensor. The stretch is left out because
+    its own stuck readings would otherwise define the baseline it is judged
+    against, which is what made an earlier local estimate collapse.
+
+    Falls back to the whole record when the season has too little data.
+    Returns (change, window hours, "season" | "year").
+    """
+    s = pd.Series(np.array(series, dtype=float))     # a copy: the caller's data stays intact
+    s.iloc[start:end] = np.nan
+    h = int(min(MAX_BASELINE_HOURS, max(3, end - start)))
+    w = SEASON_DAYS * 24
+    season = s.iloc[max(0, start - w):min(len(s), end + w)]
+    for scope, data in (("season", season), ("year", s)):
+        if data.notna().sum() < max(100, 3 * h):
+            continue
+        r = data.rolling(h, min_periods=max(2, h // 2))
+        rng = (r.max() - r.min()).to_numpy()
+        rng = rng[np.isfinite(rng)]
+        if rng.size:
+            return float(np.median(rng)), h, scope
+    return None, h, "year"
+
+
+def _year_change(series: np.ndarray, hours: int) -> float | None:
+    """The other stations' typical change over up to 72 hours, across the record.
+
+    Used where the comparison feeds a decision (the stuck-sensor score in
+    `prior_confidence`). A same-season version was tried and lowered precision
+    on the 2018 validation year from 0.71 to 0.63, so the tested comparison is
+    kept; the card states the window it actually uses.
     """
     s = pd.Series(series)
     if s.notna().sum() < 100:
@@ -255,12 +291,13 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
             mask = block[flag_col].to_numpy(dtype=bool)
             for run_i, (start, end) in enumerate(_runs(mask)):
                 peer_change = own_typical = peer_typical = None
+                baseline_hours, baseline_scope = None, None
                 if detector == "flatline":
                     seg = peer_med[start:end]
                     if np.isfinite(seg).sum() >= 2:
                         peer_change = float(np.nanmax(seg) - np.nanmin(seg))
-                    own_typical = _typical_change(plausible, end - start)
-                    peer_typical = _typical_change(peer_med, end - start)
+                    own_typical, baseline_hours, baseline_scope = _typical_change(plausible, start, end)
+                    peer_typical = _year_change(peer_med, end - start)
                 for offset, i in enumerate(range(start, end)):
                     value = float(values[i]) if np.isfinite(values[i]) else None
                     ls = local_mad[i] if np.isfinite(local_mad[i]) and local_mad[i] > 1e-9 else series_scale
@@ -289,6 +326,11 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
                         "own_typical_change": None if own_typical is None else round(own_typical, 4),
                         "peer_change_during_run": None if peer_change is None else round(peer_change, 4),
                         "peer_typical_change": None if peer_typical is None else round(peer_typical, 4),
+                        # Over how many hours, and whether from the same season.
+                        "baseline_hours": baseline_hours,
+                        "baseline_scope": baseline_scope,
+                        "peer_baseline_hours": None if detector != "flatline"
+                                               else int(min(72, max(3, end - start))),
                         "robust_z_series": None if value is None else round(abs(value - med) / series_scale, 2),
                         "network_residual_z": None if not np.isfinite(resid_series[i])
                                               else round(float(resid_series[i]), 2),

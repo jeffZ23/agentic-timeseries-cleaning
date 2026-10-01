@@ -106,7 +106,8 @@ ALLOWED_SCOPE_KEYS = {
 
 _EVIDENCE = (
     "local_median", "usual_variation", "robust_z_local", "series_median",
-    "own_typical_change", "peer_change_during_run", "peers_informative",
+    "own_typical_change", "baseline_hours", "baseline_scope",
+    "peer_change_during_run", "peers_informative",
 )
 
 

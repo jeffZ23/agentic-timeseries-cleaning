@@ -235,9 +235,10 @@ function summary(p) {
   else if (e.out_of_range)
     parts.push(`<strong>${n(p.value)}</strong> is outside what is physically possible for ${name}.`);
   else if (p.detector === 'flatline') {
-    const L = p.run_length, own = e.own_typical_change;
+    const L = p.run_length, own = e.own_typical_change, bh = e.baseline_hours || L;
+    const when = e.baseline_scope === 'season' ? 'at this time of year it' : 'it';
     parts.push(`Stuck at <strong>${n(p.value)}</strong> for <strong>${L} hours</strong>` +
-      (own ? `; it normally changes about ${n(own)} in ${L} hours.` : '.'));
+      (own != null ? `; ${when} normally changes about ${n(own)} in ${bh} hours.` : '.'));
   } else if (e.local_median != null && p.value != null && e.usual_variation) {
     const gap = Math.abs(p.value - e.local_median), dir = p.value > e.local_median ? 'above' : 'below';
     parts.push(`<strong>${n(gap)} ${dir}</strong> normal (${n(e.local_median)}), ` +
@@ -277,9 +278,11 @@ function reasons(p) {
   if (p.detector === 'flatline') {
     // Judged on stillness, against like-for-like baselines over the same
     // number of hours.
-    const L = p.run_length, own = e.own_typical_change;
+    const L = p.run_length, own = e.own_typical_change, bh = e.baseline_hours || L;
+    const season = e.baseline_scope === 'season'
+      ? 'Within a month either side (the stretch itself left out)' : 'Across the whole record';
     out.push(`The sensor reported exactly <strong>${n(v)}</strong> for <strong>${L} hours</strong> in a row` +
-      (own ? `. Over a typical ${L} hours this gauge changes by about <strong>${n(own)}</strong>.` : '.'));
+      (own != null ? `. ${season}, this gauge typically changes by about <strong>${n(own)}</strong> over ${bh} hours.` : '.'));
     if (normal !== null && normal !== undefined)
       out.push(`The value itself is ordinary for this time (normal here is about ${n(normal)}) — ` +
                `what is unusual is that it never changed.`);
@@ -289,7 +292,7 @@ function reasons(p) {
                `don't rise and fall with this one (measured agreement ${fmt(e.peer_agreement, 2)}; 0.4 or more counts as reliable). ` +
                `This call rests on the station's own history.`);
     } else if (ch !== null && ch !== undefined && pt) {
-      const cmp = `the other stations changed by <strong>${n(ch)}</strong>; over a typical ${L} hours they change by about ${n(pt)}`;
+      const cmp = `the other stations changed by <strong>${n(ch)}</strong>; over ${e.peer_baseline_hours || bh} hours they typically change by about ${n(pt)} (whole record)`;
       out.push(ch >= 0.5 * pt
         ? `During those hours ${cmp}. The river moved about as usual while this sensor did not move at all — that points to a <strong>stuck sensor</strong>.`
         : ch <= 0.25 * pt
