@@ -60,6 +60,10 @@ class AppState:
     # Which version is running. Both learn from every answer -- thresholds
     # tune themselves and similar past answers re-score new flags. With a
     # model set, Claude also writes the answers up as explicit rules.
+    # Readings asked per batch. The queue refills from the next most useful
+    # readings as it runs low, so this sets the size of a sitting, not a limit.
+    batch_size: int = 30
+
     llm_model: str | None = None
     provider: object | None = None
     distilled_ids: set = field(default_factory=set)
@@ -105,13 +109,24 @@ class AppState:
             self.points = result["points"]
             self.adjustments = result["adjustments"]
 
-            self.queue = select_active_batch(self.points, budget=30)
+            self.queue = select_active_batch(self.points, budget=self.batch_size)
             self.status = "ready"
             self.message = "Ready for review"
         except Exception as exc:  # surfaced in the interface, not swallowed
             self.status = "error"
             self.error = f"{type(exc).__name__}: {exc}"
             self.message = "Run failed"
+
+    def set_batch_size(self, n) -> dict:
+        """Change how many readings a batch asks about, and rebuild the queue."""
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "batch size must be a number"}
+        self.batch_size = max(5, min(200, n))
+        if self.points:
+            self.queue = select_active_batch(self.points, budget=self.batch_size)
+        return {"ok": True, "batch_size": self.batch_size, "n_queue": len(self.queue)}
 
     # -- versions ---------------------------------------------------------------
 
@@ -293,9 +308,9 @@ class AppState:
             examples=self.memory.labeled_examples() if self.memory is not None else None,
         )
         self.queue = [p for p in self.queue if not p.is_labeled]
-        if len(self.queue) < 8:
+        if len(self.queue) < max(3, self.batch_size // 4):
             seen = {p.id for p in self.queue}
-            for p in select_active_batch(self.points, budget=30):
+            for p in select_active_batch(self.points, budget=self.batch_size):
                 if p.id not in seen:
                     self.queue.append(p)
         return {

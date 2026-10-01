@@ -30,9 +30,9 @@ from webapp.state import STAGES, STATE
 
 STATIC = Path(__file__).parent / "static"
 
-# Readings drawn either side of a flagged point, so the analyst sees what this
-# gauge normally does rather than judging a number in isolation.
-CONTEXT_HOURS = 72
+# Readings sent either side of a flagged point -- enough for the widest zoom
+# (three weeks), so zooming never needs another request.
+CONTEXT_HOURS = 252
 
 
 def _jsonable(x):
@@ -198,6 +198,7 @@ class Handler(BaseHTTPRequestHandler):
                     "version": STATE.version(),
                     "writing_rules": STATE.writing_rules,
                     "units": _display_units(),
+                    "batch_size": STATE.batch_size,
                 })
 
             if u.path == "/api/overview":
@@ -246,6 +247,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(STATE.label_point(
                         body.get("id", ""), body.get("label", ""),
                         body.get("reason", ""), scope=scope))
+
+            if u.path == "/api/settings":
+                with STATE.lock:
+                    return self._send(STATE.set_batch_size(body.get("batch_size", 30)))
 
             if u.path == "/api/label_range":
                 with STATE.lock:

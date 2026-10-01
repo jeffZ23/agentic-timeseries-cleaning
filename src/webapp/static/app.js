@@ -179,16 +179,16 @@ function markDone() {
 
 /* ---------- 3. review ---------- */
 async function loadQueue() {
-  const d = await api('/api/queue?limit=8');
-  const st = await api('/api/status');
+  const [d, st] = await Promise.all([api('/api/queue?limit=8'), api('/api/status')]);
   const sum = st.summary || {};
   $('#rev-tiles').innerHTML = [
     tile('Waiting for you', d.total_open),
-    tile('You have reviewed', sum.n_human_labeled || 0),
+    tile('Answered by you', sum.n_human_labeled || 0),
     tile('Covered by your stretch answers', sum.n_stretch_applied || 0),
-    tile('Settled from earlier sessions',
+    tile('Settled in earlier sessions',
          Math.max(0, (sum.n_labeled || 0) - (sum.n_human_labeled || 0) - (sum.n_stretch_applied || 0)))
   ].join('');
+  renderBatch(st.batch_size || 30);
 
   if (st.status !== 'ready') {
     $('#review-cards').innerHTML =
@@ -206,12 +206,61 @@ async function loadQueue() {
   $$('svg.chart[data-chart]').forEach(attachCrosshair);
 }
 
+/* How many readings a batch asks about. The queue refills as it runs low, so
+   this is the size of a sitting, not a cap on what can be reviewed. */
+function renderBatch(n) {
+  $('#batch').innerHTML = '<span class="small muted">Questions per batch</span> ' +
+    `<span class="seg-group" role="group" aria-label="Questions per batch">` +
+    [10, 30, 50, 100].map(k => `<button class="seg ${k === n ? 'on' : ''}" aria-pressed="${k === n}"
+      onclick="setBatch(${k})">${k}</button>`).join('') + '</span>';
+}
+window.setBatch = async n => { await post('/api/settings', {batch_size: n}); loadQueue(); };
+
 function severity(p) {
   const c = p.confidence ?? 0.5;
   if (c >= 0.85) return ['critical', 'Almost certainly an error'];
   if (c >= 0.6)  return ['warning',  'Probably an error'];
   if (c >= 0.4)  return ['warning',  'Unclear — needs your judgement'];
   return ['good', 'Probably a real reading'];
+}
+
+/* The evidence in one line: the number that raised the flag, and whether the
+   other stations back it up. The full reasoning sits behind "Details". */
+function summary(p) {
+  const e = p.evidence || {}, u = unit(p.variable), name = niceVar(p.variable).toLowerCase();
+  const n = (x, d = 2) => `${fmt(x, d)} ${u}`.trim();
+  const parts = [];
+  if (p.detector === 'sentinel')
+    parts.push(`The logger wrote an error code (<strong>${fmt(p.value, 0)}</strong>) instead of a reading.`);
+  else if (e.out_of_range)
+    parts.push(`<strong>${n(p.value)}</strong> is outside what is physically possible for ${name}.`);
+  else if (p.detector === 'flatline') {
+    const L = p.run_length, own = e.own_typical_change;
+    parts.push(`Stuck at <strong>${n(p.value)}</strong> for <strong>${L} hours</strong>` +
+      (own ? `; it normally changes about ${n(own)} in ${L} hours.` : '.'));
+  } else if (e.local_median != null && p.value != null && e.usual_variation) {
+    const gap = Math.abs(p.value - e.local_median), dir = p.value > e.local_median ? 'above' : 'below';
+    parts.push(`<strong>${n(gap)} ${dir}</strong> normal (${n(e.local_median)}), ` +
+      `<strong>${fmt(gap / e.usual_variation, 1)}×</strong> its usual ±${n(e.usual_variation, e.usual_variation < 1 ? 3 : 1)}.`);
+  }
+  parts.push(peerSummary(p));
+  return parts.filter(Boolean).join(' ');
+}
+
+function peerSummary(p) {
+  const e = p.evidence || {};
+  if (p.detector === 'sentinel' || e.out_of_range) return '';
+  if (!e.peers_informative) return 'Other stations aren\'t a reliable comparison here.';
+  if (p.detector === 'flatline') {
+    const ch = e.peer_change_during_run, pt = e.peer_typical_change;
+    if (ch == null || !pt) return '';
+    return ch >= 0.5 * pt ? 'The other stations kept changing as usual, which points to a stuck sensor.'
+         : ch <= 0.25 * pt ? 'The whole river was unusually still, so a calm period is plausible.' : '';
+  }
+  const z = e.network_residual_z;
+  if (z == null) return '';
+  return Math.abs(z) <= 1.5 ? 'The other stations changed too, so this may be a real river event.'
+                            : 'The other stations did not change, which points to this station.';
 }
 
 /* Evidence in plain language. Every statement names the number behind it, so a
@@ -275,109 +324,130 @@ function reasons(p) {
 
 function card(p) {
   const [tone, toneLabel] = severity(p);
-  const u = unit(p.variable);
+  const u = unit(p.variable), s = p.series || {};
+  const stretch = p.stretch && p.stretch.run_length > 1;
+  const v = viewOf(p.id);
   return `
   <div class="panel" id="card-${p.id}">
     <div class="review-head">
-      <span class="badge ${tone}">${toneLabel}</span>
       <span class="reading">${fmt(p.value, 2)} <span class="muted small">${u}</span></span>
-      <span class="muted small">${niceVar(p.variable)} · ${(p.series && p.series.station_name) || 'station ' + p.sensor_id} · ${p.timestamp.slice(0, 16)}</span>
+      <span class="small">${niceVar(p.variable)} · ${s.station_name || p.sensor_id} · ${p.timestamp.slice(0, 16)}</span>
       <div class="spacer"></div>
       <span class="badge warning">${CHECK[p.detector] || p.detector}</span>
+      <span class="badge ${tone}">${toneLabel}</span>
     </div>
+    <p class="why-line">${summary(p)}</p>
+    <details class="why-more"><summary>Details</summary>
+      <ul>${reasons(p).map(r => `<li>${r}</li>`).join('')}</ul></details>
 
-    <div class="why">
-      <strong>Why this was flagged</strong>
-      <ul>${reasons(p).map(r => `<li>${r}</li>`).join('')}</ul>
-    </div>
-
-    <figure>
-      <figcaption>Three days either side of the reading you are deciding on. Move your pointer over the chart (or click it and use ← →) to read exact values${p.stretch && p.stretch.run_length > 1 ? '; drag across it to mark part of the stretch' : ''}.</figcaption>
-      <div class="chartwrap">${chart(p)}<div class="tip" role="status" aria-live="polite"></div></div>
+    <div class="chart-bar">
+      <span class="seg-group" role="group" aria-label="Zoom">${VIEWS.map(([k, label]) =>
+        `<button class="seg ${k === v ? 'on' : ''}" data-view="${k}" aria-pressed="${k === v}"
+          onclick="zoom('${p.id}','${k}')">${label}</button>`).join('')}</span>
       ${legend(p)}
-    </figure>
+    </div>
+    <div class="chartwrap">${chart(p)}<div class="tip" role="status" aria-live="polite"></div></div>
+    <div class="hint">Hover to read values${stretch ? ' · drag across the bracketed stretch to mark only its bad part' : ''}.</div>
 
     ${stretchChoice(p)}
-    <textarea id="why-${p.id}" placeholder="Why? For example: 'gauge was serviced that week', 'storm on the 12th', 'sensor fouled by algae'. What you write here is kept and reused."></textarea>
-    ${p.stretch && p.stretch.run_length > 1 ? `<div class="mark-result" id="mark-result-${p.id}" style="display:none">
-      <p class="small" id="mark-text-${p.id}"></p>
-      <button class="action danger" onclick="saveMark('${p.id}')">Save: marked readings are errors, the rest are fine</button>
-      <button class="action" onclick="clearMark('${p.id}')">Clear marking</button>
+    <input class="reason" id="why-${p.id}" type="text"
+      placeholder="Reason, kept and reused: e.g. 'storm on the 12th', 'sensor cleaned that day'">
+    ${stretch ? `<div class="mark-result" id="mark-result-${p.id}" style="display:none">
+      <span class="small" id="mark-text-${p.id}"></span>
+      <button class="action danger" onclick="saveMark('${p.id}')">Save marking</button>
+      <button class="action" onclick="clearMark('${p.id}')">Clear</button>
     </div>` : ''}
     <div class="decide">
-      <button class="action danger"  onclick="decide('${p.id}','anomaly')">Confirm — this is an error</button>
-      <button class="action primary" onclick="decide('${p.id}','normal')">Reject — this reading is fine</button>
-      <span class="hint">Confirming marks it for repair. Rejecting keeps the original reading.</span>
+      <button class="action danger" title="Marks it for repair" onclick="decide('${p.id}','anomaly')">It's an error</button>
+      <button class="action primary" title="Keeps the original reading" onclick="decide('${p.id}','normal')">It's fine</button>
     </div>
   </div>`;
 }
 
-/* When the reading is one of a run, say so in words and let the analyst decide
-   whether their answer covers the run. The question is still about one
-   reading; the scope of the answer is explicit, never implied. */
+/* When the reading is one of a run, the answer can cover the run. The scope is
+   explicit, never implied; unticking answers for this one reading only. */
 function stretchChoice(p) {
   const st = p.stretch || {};
   if (!(st.run_length > 1)) return '';
-  const u = unit(p.variable), n = st.run_length;
-  const hours = `${st.run_start.slice(5, 16)} to ${st.run_end.slice(5, 16)}`;
+  const u = unit(p.variable);
   const what = p.detector === 'flatline' && st.run_distinct_values?.length === 1
-    ? `in a row where the sensor reported exactly <strong>${fmt(st.run_distinct_values[0], 2)} ${u}</strong>`
-    : `in a row that were all flagged as <strong>${(CHECK[p.detector] || p.detector).toLowerCase()}</strong>`;
-  const decided = st.run_n_decided > 0
-    ? ` ${st.run_n_decided} of them already have an answer, which will be kept.` : '';
-  return `<div class="stretch">
-    <p>This reading is <strong>1 of ${n}</strong> ${what} (${hours}, bracketed on the chart).${decided}</p>
-    <label class="check"><input type="checkbox" id="stretch-${p.id}" checked>
-      Apply my answer to all ${n} readings in this stretch</label>
-    <div class="hint">Untick to answer for this one reading only. The other readings then stay undecided.</div>
-    <div class="mark-ui">
-      <p class="hint"><strong>Only part of the stretch wrong?</strong> Drag across the chart over the
-        readings that are errors (or click the chart, press Enter, move with ← →, and press Enter again).</p>
-    </div>
-  </div>`;
+    ? `stuck at ${fmt(st.run_distinct_values[0], 2)} ${u}`
+    : `flagged as ${(CHECK[p.detector] || p.detector).toLowerCase()}`;
+  const decided = st.run_n_decided > 0 ? `; ${st.run_n_decided} already answered, kept` : '';
+  return `<label class="check stretch-line" title="Untick to answer for this one reading only">
+    <input type="checkbox" id="stretch-${p.id}" checked>
+    <span>Apply my answer to all <strong>${st.run_length}</strong> readings ${what}
+    (${st.run_start.slice(5, 16)} to ${st.run_end.slice(5, 16)}${decided})</span></label>`;
 }
 
-/* Every mark on the chart has a legend entry, and the grey line says exactly
-   what it is made of -- which stations, combined how -- and whether it counts
-   as evidence here. */
 function legend(p) {
   const s = p.series || {};
   const nOther = (s.flagged || []).filter(Boolean).length - 1;
-  const names = s.peer_names || [];
-  const peerText = !names.length ? '' :
-    `Median of ${names.length === 1 ? 'the other station' : 'the other ' + names.length + ' stations'}` +
-    ` measuring this (${names.join(', ')}), same hour` +
-    (s.peers_informative ? ' — usually tracks this station'
-                         : ' — <em>for context only; they usually don\'t move with this station</em>');
+  const names = (s.peer_names || []).join(', ');
   return `<div class="legend">
-    <span class="key"><span class="swatch" style="background:var(--series-1)"></span>This station${s.station_name ? ' (' + s.station_name + ')' : ''}</span>
-    ${peerText ? `<span class="key"><span class="swatch" style="height:0;border-top:2px dashed var(--peers);opacity:${s.peers_informative ? 1 : .6}"></span>${peerText}</span>` : ''}
-    <span class="key"><span class="dot" style="background:var(--critical)"></span>The one reading you are deciding on</span>
-    ${nOther > 0 ? `<span class="key"><svg width="12" height="12" aria-hidden="true"><line x1="6" y1="2" x2="6" y2="10" stroke="var(--text-secondary)" stroke-width="1.5"/></svg>Ticks under the chart: ${nOther} other readings also flagged — separate findings</span>` : ''}
-    ${segmentNote(s)}
+    <span class="key"><span class="swatch" style="background:var(--series-1)"></span>${s.station_name || 'This station'}</span>
+    ${names ? `<span class="key" title="Median of: ${names}"><span class="swatch" style="height:0;border-top:2px dashed var(--peers)"></span>Other stations${s.peers_informative ? '' : ' (context only)'}</span>` : ''}
+    <span class="key"><span class="dot" style="background:var(--critical)"></span>This reading</span>
+    ${nOther > 0 ? `<span class="key" title="${nOther} other readings in view are also flagged; each is a separate finding"><svg width="10" height="12" aria-hidden="true"><line x1="5" y1="2" x2="5" y2="10" stroke="var(--text-secondary)" stroke-width="1.5"/></svg>Other flags</span>` : ''}
+    ${(s.in_segment || []).some(Boolean) ? `<span class="key" title="A period being checked separately for gauge drift (listed in step 2)"><span class="swatch" style="width:12px;height:10px;background:var(--text-secondary);opacity:.25"></span>Drift check</span>` : ''}
   </div>`;
 }
 
-/* A shaded band only reads as a band if it has an edge. When the whole window
-   lies inside a drift period the shading fills the background uniformly and is
-   invisible, so the legend says it in words instead. */
-function segmentNote(s) {
-  const seg = s.in_segment || [];
-  if (!seg.some(Boolean)) return '';
-  if (seg.every(Boolean))
-    return `<span class="key">This whole window lies inside a period being checked separately for gauge drift (listed in step 2).</span>`;
-  return `<span class="key"><span class="swatch" style="width:14px;height:10px;background:var(--text-secondary);opacity:.25"></span>Shaded: a period being checked separately for gauge drift</span>`;
+/* ---------- zoom ---------- */
+const VIEWS = [['close', 'Close-up'], ['1d', '1 day'], ['6d', '6 days'], ['3w', '3 weeks']];
+const VIEW = {};                                   // card id -> chosen view
+const viewOf = id => VIEW[id] || '6d';
+
+/* The hours on screen for a card: a window around the reading, or, in
+   close-up, the stretch with some margin either side. */
+function windowOf(p) {
+  const s = p.series, n = s.t.length, st = p.stretch || {};
+  let fi = s.t.indexOf(s.focus);
+  if (fi < 0) fi = Math.floor(n / 2);
+  const v = viewOf(p.id);
+  let i0, i1;
+  if (v === 'close') {
+    let a = fi, b = fi;
+    if (st.run_length > 1) {
+      const ra = s.t.indexOf(st.run_start.slice(0, 16)), rb = s.t.indexOf(st.run_end.slice(0, 16));
+      a = ra >= 0 ? ra : 0; b = rb >= 0 ? rb : n - 1;
+    }
+    const pad = Math.max(4, Math.round((b - a + 1) * 0.6));
+    i0 = a - pad; i1 = b + pad;
+  } else {
+    const half = {'1d': 12, '6d': 72, '3w': 252}[v];
+    i0 = fi - half; i1 = fi + half;
+  }
+  return [Math.max(0, i0), Math.min(n - 1, i1)];
 }
 
-/* One series plus a peer reference. Robust y-scale: a single extreme value must
-   not flatten the shape the analyst is being asked to judge. */
+window.zoom = (id, v) => {
+  VIEW[id] = v;
+  const g = CHARTS[id], card = $('#card-' + id);
+  if (!g || !card) return;
+  card.querySelector('.chartwrap').innerHTML =
+    chart(g.p) + '<div class="tip" role="status" aria-live="polite"></div>';
+  attachCrosshair(card.querySelector('svg.chart'));
+  card.querySelectorAll('.chart-bar .seg').forEach(b => {
+    const on = b.dataset.view === v;
+    b.classList.toggle('on', on); b.setAttribute('aria-pressed', on);
+  });
+  const m = MARKS[id];
+  if (m) drawMark(id, g.p.series.t.indexOf(m.start), g.p.series.t.indexOf(m.end));
+};
+
+/* One series plus a peer reference, over the hours in view. Robust y-scale,
+   refitted to what is visible: a single extreme value must not flatten the
+   shape the analyst is being asked to judge. */
 function chart(p) {
   const s = p.series;
   if (!s || !s.t || !s.t.length) return '<div class="muted small">No surrounding data available.</div>';
   const W = 900, H = 240, P = 48;
   const TOP = 24;             // room for the "this reading" callout
   const AXIS = H - 52;        // plot bottom; below it: ticks, bracket, dates
-  const all = [...s.v, ...s.peers].filter(x => x !== null);
+  const [i0, i1] = windowOf(p), span = Math.max(1, i1 - i0);
+  const n = s.t.length;
+  const all = [...s.v.slice(i0, i1 + 1), ...s.peers.slice(i0, i1 + 1)].filter(x => x !== null);
   if (!all.length) return '<div class="muted small">No values in this window.</div>';
   const sorted = [...all].sort((a, b) => a - b);
   const q = f => sorted[Math.max(0, Math.min(sorted.length - 1, Math.floor(f * (sorted.length - 1))))];
@@ -385,71 +455,76 @@ function chart(p) {
   if (hi - lo < 1e-9) { lo = Math.min(...all); hi = Math.max(...all); }
   if (hi - lo < 1e-9) hi = lo + 1;
   const pad = (hi - lo) * 0.15; lo -= pad; hi += pad;
-  const n = s.t.length;
-  const X = i => P + (i / (n - 1 || 1)) * (W - P - 12);
+  const X = i => P + ((i - i0) / span) * (W - P - 12);
   const Y = v => AXIS - ((Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo)) * (AXIS - TOP);
+  const range = f => { const out = []; for (let i = i0; i <= i1; i++) out.push(f(i)); return out; };
   const line = arr => { let d = '', pen = false;
-    arr.forEach((v, i) => { if (v === null) { pen = false; return; }
-      d += (pen ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(v).toFixed(1) + ' '; pen = true; });
+    for (let i = i0; i <= i1; i++) { const v = arr[i];
+      if (v === null) { pen = false; continue; }
+      d += (pen ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(v).toFixed(1) + ' '; pen = true; }
     return d; };
   const fi = s.t.indexOf(s.focus);
 
   // Drift periods: shaded background, behind everything.
-  let bands = '', i0 = 0;
+  let bands = '', k = i0;
   const seg = s.in_segment || [];
-  while (i0 < n) {
-    if (seg[i0]) { let j = i0; while (j < n && seg[j]) j++;
-      bands += `<rect x="${X(i0).toFixed(1)}" y="${TOP}" width="${Math.max(2, X(j - 1) - X(i0)).toFixed(1)}"
+  while (k <= i1) {
+    if (seg[k]) { let j = k; while (j <= i1 && seg[j]) j++;
+      bands += `<rect x="${X(k).toFixed(1)}" y="${TOP}" width="${Math.max(2, X(j - 1) - X(k)).toFixed(1)}"
         height="${(AXIS - TOP).toFixed(1)}" fill="var(--text-secondary)" opacity="0.10"/>`;
-      i0 = j; } else i0++;
+      k = j; } else k++;
   }
 
-  // Other flagged readings are NOT drawn on the line. On a stuck sensor they
-  // share the focus reading's exact value, so dots on the line looked identical
-  // to the one being decided. They become small ticks under the axis instead.
-  const ticks = s.flagged.map((f, i) => f && i !== fi
+  // Other flagged readings are ticks under the axis, not dots on the line: on
+  // a stuck sensor they share the focus reading's value and would look alike.
+  const ticks = range(i => s.flagged[i] && i !== fi
     ? `<line x1="${X(i).toFixed(1)}" y1="${AXIS + 4}" x2="${X(i).toFixed(1)}" y2="${AXIS + 10}"
          stroke="var(--text-secondary)" stroke-width="1.5"/>` : '').join('');
 
-  // The stretch this reading belongs to, bracketed -- what "apply to all"
-  // would cover, and the only part of the chart that can be marked.
+  // Zoomed in far enough to tell hours apart: show each reading.
+  const dots = span <= 60 ? range(i => s.v[i] === null || i === fi ? '' :
+    `<circle cx="${X(i).toFixed(1)}" cy="${Y(s.v[i]).toFixed(1)}" r="2.2" fill="var(--series-1)"/>`).join('') : '';
+
+  // The stretch, bracketed: what "apply to all" covers and what can be marked.
   let bracket = '', ra = null, rb = null;
   const st = p.stretch || {};
   if (st.run_length > 1) {
     const a = s.t.indexOf(st.run_start.slice(0, 16)), b = s.t.indexOf(st.run_end.slice(0, 16));
     ra = a >= 0 ? a : 0; rb = b >= 0 ? b : n - 1;
-    const xa = X(ra), xb = X(rb), yb = AXIS + 20;
-    bracket = `<path d="M${xa.toFixed(1)} ${yb - 5} V${yb} H${xb.toFixed(1)} V${yb - 5}"
-        fill="none" stroke="var(--text-primary)" stroke-width="1.5"/>
-      <text x="${((xa + xb) / 2).toFixed(1)}" y="${yb + 14}" font-size="11" text-anchor="middle"
-        fill="var(--text-primary)">this stretch · ${st.run_length} readings</text>`;
+    const va = Math.max(ra, i0), vb = Math.min(rb, i1);
+    if (va <= vb) {
+      const xa = X(va), xb = X(vb), yb = AXIS + 20;
+      bracket = `<path d="M${xa.toFixed(1)} ${yb - 5} V${yb} H${xb.toFixed(1)} V${yb - 5}"
+          fill="none" stroke="var(--text-primary)" stroke-width="1.5"/>
+        <text x="${((xa + xb) / 2).toFixed(1)}" y="${yb + 14}" font-size="11" text-anchor="middle"
+          fill="var(--text-primary)">stretch · ${st.run_length} readings</text>`;
+    }
   }
 
-  // The one reading being decided: the only mark on the line, labelled.
-  const focus = fi >= 0 && s.v[fi] !== null
+  // The one reading being decided: the only large mark on the line.
+  const focus = fi >= i0 && fi <= i1 && s.v[fi] !== null
     ? `<line x1="${X(fi).toFixed(1)}" y1="${TOP - 4}" x2="${X(fi).toFixed(1)}" y2="${AXIS}"
          stroke="var(--critical)" stroke-width="1.5" stroke-dasharray="3 3" opacity="0.75"/>
        <circle cx="${X(fi).toFixed(1)}" cy="${Y(s.v[fi]).toFixed(1)}" r="6"
          fill="var(--critical)" stroke="var(--surface)" stroke-width="2"/>
        <text x="${X(fi).toFixed(1)}" y="${TOP - 10}" font-size="11" font-weight="600"
-         text-anchor="middle" fill="var(--critical)">this reading · ${s.focus.slice(11)}</text>` : '';
+         text-anchor="middle" fill="var(--critical)">${s.focus.slice(11)}</text>` : '';
 
-  // Remember this chart's geometry so the crosshair can map a pointer
-  // position back to an hour and read the exact values there.
-  CHARTS[p.id] = {p, s, W, P, n, TOP, AXIS, X, Y, fi, ra, rb};
+  // Geometry for the crosshair and marking, in whole-series hour indices.
+  CHARTS[p.id] = {p, s, W, P, n, TOP, AXIS, X, Y, fi, ra, rb, i0, i1};
 
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" tabindex="0" data-chart="${p.id}"
-      aria-label="Readings around the reading being decided, with other stations for comparison. Move the pointer, or use the left and right arrow keys, to read exact values.">
+      aria-label="Readings around the reading being decided, with other stations for comparison. Use the left and right arrow keys to read exact values.">
     ${bands}
     <rect class="mark" x="0" y="${TOP}" width="0" height="${(AXIS - TOP).toFixed(1)}" style="display:none" pointer-events="none"/>
     <line x1="${P}" y1="${AXIS}" x2="${W - 12}" y2="${AXIS}" stroke="var(--line-strong)"/>
     <path d="${line(s.peers)}" fill="none" stroke="var(--peers)" stroke-width="${s.peers_informative ? 2 : 1.25}" stroke-dasharray="5 4" opacity="${s.peers_informative ? 1 : .55}"/>
     <path d="${line(s.v)}" fill="none" stroke="var(--series-1)" stroke-width="2"/>
-    ${ticks}${bracket}${focus}
+    ${dots}${ticks}${bracket}${focus}
     <text x="${P - 6}" y="${TOP + 4}" font-size="11" text-anchor="end" fill="var(--text-secondary)">${fmt(hi, 1)}</text>
     <text x="${P - 6}" y="${AXIS}" font-size="11" text-anchor="end" fill="var(--text-secondary)">${fmt(lo, 1)}</text>
-    <text x="${P}" y="${H - 4}" font-size="11" fill="var(--text-secondary)">${s.t[0]}</text>
-    <text x="${W - 12}" y="${H - 4}" font-size="11" fill="var(--text-secondary)" text-anchor="end">${s.t[n - 1]}</text>
+    <text x="${P}" y="${H - 4}" font-size="11" fill="var(--text-secondary)">${s.t[i0]}</text>
+    <text x="${W - 12}" y="${H - 4}" font-size="11" fill="var(--text-secondary)" text-anchor="end">${s.t[i1]}</text>
     <g class="xhair" style="display:none" pointer-events="none">
       <line x1="0" y1="${TOP}" x2="0" y2="${AXIS}" stroke="var(--text-primary)" stroke-width="1" opacity=".6"/>
       <circle class="xh-v" r="4.5" fill="var(--series-1)" stroke="var(--surface)" stroke-width="2"/>
@@ -469,10 +544,10 @@ function attachCrosshair(svg) {
   const xh = svg.querySelector('.xhair'), line = xh.querySelector('line');
   const dotV = xh.querySelector('.xh-v'), dotP = xh.querySelector('.xh-p');
   const u = unit(g.p.variable);
-  let idx = g.fi >= 0 ? g.fi : Math.floor(g.n / 2);
+  let idx = g.fi >= g.i0 && g.fi <= g.i1 ? g.fi : Math.floor((g.i0 + g.i1) / 2);
 
   const show = i => {
-    idx = Math.max(0, Math.min(g.n - 1, i));
+    idx = Math.max(g.i0, Math.min(g.i1, i));
     const s = g.s, x = g.X(idx), v = s.v[idx], pv = s.peers[idx];
     xh.style.display = '';
     line.setAttribute('x1', x); line.setAttribute('x2', x);
@@ -499,7 +574,7 @@ function attachCrosshair(svg) {
   const toIndex = clientX => {
     const r = svg.getBoundingClientRect();
     const x = (clientX - r.left) / r.width * g.W;
-    return Math.round((x - g.P) / (g.W - g.P - 12) * (g.n - 1));
+    return Math.round(g.i0 + (x - g.P) / (g.W - g.P - 12) * (g.i1 - g.i0));
   };
 
   // Marking part of a stretch: drag across the chart, or press Enter at one
@@ -508,7 +583,7 @@ function attachCrosshair(svg) {
   const canMark = g.ra !== null;
   let dragFrom = null, keyFrom = null;
   const markBetween = (i, j) => {
-    const a = Math.max(Math.min(i, j), g.ra), b = Math.min(Math.max(i, j), g.rb);
+    const a = Math.max(Math.min(i, j), g.ra, g.i0), b = Math.min(Math.max(i, j), g.rb, g.i1);
     if (a > b) return false;
     drawMark(svg.dataset.chart, a, b);
     return true;
@@ -524,7 +599,7 @@ function attachCrosshair(svg) {
   });
   svg.addEventListener('pointerup', () => {
     if (dragFrom !== null && idx !== dragFrom && !markBetween(dragFrom, idx))
-      flash('Only the bracketed stretch can be marked.');
+      flash('Only the bracketed stretch, where it is in view, can be marked.');
     dragFrom = null;
   });
   svg.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse' && dragFrom === null) hide(); });
@@ -535,8 +610,8 @@ function attachCrosshair(svg) {
     const move = i => { show(i); if (keyFrom !== null) markBetween(keyFrom, idx); };
     if (e.key === 'ArrowRight') { move(idx + step); e.preventDefault(); }
     else if (e.key === 'ArrowLeft') { move(idx - step); e.preventDefault(); }
-    else if (e.key === 'Home') { move(0); e.preventDefault(); }
-    else if (e.key === 'End') { move(g.n - 1); e.preventDefault(); }
+    else if (e.key === 'Home') { move(g.i0); e.preventDefault(); }
+    else if (e.key === 'End') { move(g.i1); e.preventDefault(); }
     else if (e.key === 'Enter' && canMark) {
       e.preventDefault();
       if (keyFrom === null) { keyFrom = idx; markBetween(idx, idx); }
@@ -551,21 +626,24 @@ const MARKS = {};
 
 function drawMark(id, a, b) {
   const g = CHARTS[id], svg = $(`svg[data-chart="${id}"]`);
-  const half = (g.W - g.P - 12) / Math.max(1, g.n - 1) / 2;
+  // Only what is on screen counts: the in-view part of the stretch is answered,
+  // anything of it outside the view stays undecided rather than called fine.
+  const va = Math.max(g.ra, g.i0), vb = Math.min(g.rb, g.i1);
+  a = Math.max(a, va); b = Math.min(b, vb);
+  if (a < 0 || b < 0 || a > b) { clearMark(id); return; }
+  const half = (g.W - g.P - 12) / Math.max(1, g.i1 - g.i0) / 2;
   const rect = svg.querySelector('.mark');
   rect.setAttribute('x', (g.X(a) - half).toFixed(1));
   rect.setAttribute('width', (g.X(b) - g.X(a) + 2 * half).toFixed(1));
   rect.style.display = '';
-  // Only the part of the stretch on this chart is answered; any of it beyond
-  // the chart's six days stays undecided rather than being called fine unseen.
-  MARKS[id] = {start: g.s.t[a], end: g.s.t[b], view_start: g.s.t[g.ra], view_end: g.s.t[g.rb]};
-  const total = g.rb - g.ra + 1, rest = total - (b - a + 1);
+  MARKS[id] = {start: g.s.t[a], end: g.s.t[b], view_start: g.s.t[va], view_end: g.s.t[vb]};
+  const total = vb - va + 1, rest = total - (b - a + 1);
   const unseen = (g.p.stretch.run_length || total) - total;
   $('#mark-text-' + id).innerHTML =
     `Marked <strong>${g.s.t[a].slice(5)} to ${g.s.t[b].slice(5)}</strong>: ` +
-    `${b - a + 1} of ${total} readings will be saved as <strong>errors</strong>` +
-    (rest ? `, the other ${rest} as <strong>fine</strong>.` : '.') +
-    (unseen > 0 ? ` The ${unseen} readings of this stretch beyond the chart stay undecided.` : '');
+    `${b - a + 1} reading${b > a ? 's' : ''} saved as <strong>errors</strong>` +
+    (rest ? `, ${rest} as <strong>fine</strong>` : '') +
+    (unseen > 0 ? `; ${unseen} out of view stay undecided.` : '.');
   $('#mark-result-' + id).style.display = '';
   $(`#card-${id} .decide`).style.display = 'none';
 }

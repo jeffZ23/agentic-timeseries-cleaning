@@ -160,11 +160,6 @@ svg.chart { display: block; width: 100%; height: 240px; background: var(--surfac
 .swatch { width: 16px; height: 3px; border-radius: 2px; display: inline-block; }
 .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
 
-textarea {
-  width: 100%; margin-top: 10px; padding: 10px 12px; font: inherit; font-size: 14px;
-  border: 1px solid var(--line-strong); border-radius: 8px;
-  background: var(--surface); color: var(--text-primary); resize: vertical; min-height: 54px;
-}
 .decide { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; align-items: center; }
 .hint { font-size: 12px; color: var(--text-muted); }
 
@@ -175,9 +170,6 @@ textarea {
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
 /* the stretch statement and its scope choice */
-.stretch { margin-top: 12px; padding: 11px 14px; border: 1px solid var(--line-strong);
-  border-radius: 8px; font-size: 14px; }
-.stretch p { margin: 0 0 8px; }
 label.check { display: flex; gap: 8px; align-items: center; font-weight: 500; cursor: pointer; }
 label.check input { width: 16px; height: 16px; }
 
@@ -216,6 +208,25 @@ svg.chart:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2p
 /* ---------- marking the faulty part of a stretch ---------- */
 svg.chart .mark { fill: var(--critical); fill-opacity: .14; stroke: var(--critical);
   stroke-width: 1.5; stroke-dasharray: 5 3; }
-.mark-ui { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line-strong); }
 .mark-result { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .mark-result p { flex-basis: 100%; margin: 0; }
+
+/* ---------- review card, concise ---------- */
+.row-between { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.batch { display: flex; align-items: center; gap: 8px; }
+.why-line { margin: 10px 0 2px; }
+.why-more { font-size: 13px; color: var(--text-secondary); margin-bottom: 4px; }
+.why-more summary { cursor: pointer; width: max-content; }
+.why-more ul { margin: 6px 0 0; padding-left: 18px; }
+.chart-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  flex-wrap: wrap; margin: 12px 0 6px; }
+.chart-bar .legend { margin: 0; gap: 12px; }
+.seg-group { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 8px; overflow: hidden; }
+.seg { font: inherit; font-size: 12px; padding: 4px 10px; background: transparent; color: var(--text-secondary);
+  border: 0; border-right: 1px solid var(--line-strong); cursor: pointer; }
+.seg:last-child { border-right: 0; }
+.seg.on { background: var(--accent-soft); color: var(--text-primary); font-weight: 600; }
+.seg:focus-visible { outline: 2px solid var(--series-1); outline-offset: -2px; }
+.stretch-line { margin-top: 10px; font-weight: 400; font-size: 14px; }
+input.reason { width: 100%; margin-top: 10px; padding: 8px 10px; font: inherit; font-size: 14px;
+  border: 1px solid var(--line-strong); border-radius: 8px; background: var(--panel); color: var(--text-primary); }

@@ -23,6 +23,8 @@ def main() -> None:
     ap.add_argument("--reviewer", default="analyst", help="name recorded against decisions")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--batch-size", type=int, default=30,
+                    help="readings asked per review batch (changeable on the review page)")
     ap.add_argument(
         "--llm", choices=sorted(MODELS), default="off",
         help="off: learn from answers only (no API use). sonnet/opus: Claude also "
@@ -33,6 +35,7 @@ def main() -> None:
     STATE.data_dir = Path(args.data)
     STATE.knowledge_dir = Path(args.knowledge)
     STATE.reviewer = args.reviewer
+    STATE.batch_size = args.batch_size
     STATE.llm_model = MODELS[args.llm]
     if STATE.llm_model:
         from llm.registry import make_provider

@@ -54,7 +54,7 @@ Four numbered steps, in plain language for an analyst who is not a programmer:
 |---|---|
 | **1 · The data** | Which stations, what they measure, how complete the record is |
 | **2 · Find problems** | Runs the checks and reports what each found. Nothing is changed yet |
-| **3 · Review findings** | One reading at a time with its evidence and an interactive chart; confirm or turn it down. When a reading is part of a flagged stretch, the answer can cover the whole stretch, or the analyst can drag across the chart to mark just the faulty part |
+| **3 · Review findings** | One reading at a time: a one-line reason it was flagged (full detail on request) and a chart to zoom from close-up to three weeks and read exact values. Answer for the reading, for its whole flagged stretch, or drag across the chart to mark just the faulty part. Batches of 10-100 questions |
 | **4 · What it learned** | Every decision and who made it, how each check was retuned, and the rules |
 
 **Two versions**, chosen at start-up. Both learn from every answer. With
