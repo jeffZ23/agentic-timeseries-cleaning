@@ -8,9 +8,12 @@ over the same menu does the same job without a model: the baseline.
 Both sets of checks are compared on 2018 (validation). Then the product is
 scored once on the test data -- 2019, and Blacksmith Fork -- with and without
 the checks, with no memory and with the memory learned from analysts' answers.
+`--full-system` scores the whole product: each LLM development run's memory
+and rules (experiment_lro.py), with and without Claude's checks.
 
 Usage:
     python src/experiment_checks.py --tag sonnet --final-test
+    python src/experiment_checks.py --tag sonnet --full-system opus-v2 opus-v2-r2 opus-v2-r3 sonnet-v2
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ os.environ["ENVCLEAN_DOMAIN"] = "lro"  # before anything imports the domain
 import argparse  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
+import tempfile  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -54,12 +58,15 @@ def union_stats(checks, bench) -> dict:
 
 
 def product(readings, truth, checks, memory_path=None) -> dict:
+    """Score the product on one split, with no memory or a copy of a run's memory and rules."""
     if memory_path is None:
         m, k, tmp = empty_memory()
     else:
-        tmp = Path(memory_path).parent / "_eval_copy"
-        tmp.mkdir(exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix="checks_eval_"))
         shutil.copy(memory_path, tmp / "memory.sqlite")
+        rules = Path(memory_path).parent / "knowledge"
+        if rules.exists():
+            shutil.copytree(rules, tmp / "knowledge")
         m, k = MemoryStore(tmp / "memory.sqlite"), KnowledgeBase(tmp / "knowledge").load()
     out = evaluate(readings, truth, m, k, 1.0, checks=checks or None)
     shutil.rmtree(tmp, ignore_errors=True)
@@ -83,6 +90,23 @@ def final_test(data: Path, chosen: dict, memory: str) -> dict:
     return out
 
 
+def full_system(data: Path, checks: list, runs: list[str], runs_dir: Path) -> dict:
+    """The whole product on the test data: each development run's memory and
+    rules, with and without the extra checks. Every part was fixed before this
+    was run; nothing is chosen from it."""
+    out = {}
+    for split in ("test_later_year", "test_new_site"):
+        r, t = load_split(data, split)
+        print(f"\nTEST {split}")
+        for run in runs:
+            for name, ch in (("rules", []), ("rules + extra checks", checks)):
+                s = product(r, t, ch, runs_dir / run / "memory.sqlite")
+                out[f"{split} | {run} | {name}"] = s
+                print(f"  {run:<11} {name:<21} P {s['precision']:.3f} R {s['recall']:.3f} "
+                      f"F1 {s['f1']:.3f} FP {s['fp']:5d} needs review {s['needs_review']}")
+    return out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", default="data_lro_hourly")
@@ -96,9 +120,22 @@ def main() -> None:
     parser.add_argument("--test-existing", action="store_true",
                         help="skip design; score this run's saved checks on the test data, once")
     parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--full-system", nargs="+", metavar="RUN",
+                        help="skip design; score these experiment_lro runs' memory and rules "
+                             "with and without this run's Claude checks, on the test data")
+    parser.add_argument("--lro-runs", default="runs/lro")
     args = parser.parse_args()
 
     data, work = Path(args.data), Path(args.runs) / args.tag
+    if args.full_system:
+        out = work / "full_system.json"
+        if out.exists():
+            raise SystemExit(f"{out} exists; the test set is used once")
+        claude = [json.loads(p.read_text()) for p in sorted((work / "claude").glob("*.json"))]
+        result = full_system(data, claude, args.full_system, Path(args.lro_runs))
+        out.write_text(json.dumps(result, indent=1))
+        print(f"\nwrote {out}")
+        return
     if args.test_existing:
         log = json.loads((work / "results.json").read_text())
         if "test" in log:

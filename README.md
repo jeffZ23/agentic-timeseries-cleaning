@@ -67,6 +67,30 @@ API cost. A badge in the header says which version is running.
 
 ## Results
 
+### Headline: the whole system on data it never saw
+
+Logan River, test data used once. Each part was fixed before testing; the
+ranges are over four LLM development runs (three Opus 5.5, one Sonnet 5.5).
+
+| Test set | Setup | Precision | Recall | F1 | False alarms | Needs review |
+|---|---|---|---|---|---|---|
+| 2019, same sites | built-in checks, no memory | 0.49 | 0.39 | 0.43 | 3,871 | 6,275 |
+| | + learning from ~440 answers | 0.73 | 0.36 | 0.48 | 1,288 | 3,948 |
+| | + Claude's rules | 0.77 | 0.36 | 0.49 | 1,013-1,026 | 2,990-3,901 |
+| | **+ Claude's extra checks: full system** | **0.76** | **0.50** | **0.60** | 1,548-1,561 | 4,957-5,868 |
+| Blacksmith Fork, unseen | built-in checks, no memory | 0.22 | 0.11 | 0.15 | 1,853 | 1,801 |
+| | full system | 0.44 | 0.07 | 0.12 | 405-417 | 488-520 |
+
+- **The parts add up on 2019.** Answers cut false alarms by 67%, Claude's
+  rules bring that to 74%, and Claude's extra checks then catch 41% more
+  faults (recall 0.36 to 0.50) for about 535 more false alarms. Their flags
+  bring the review queue back near its starting size, but at 0.76 precision
+  rather than 0.49.
+- **At a new site only the learning from answers carries over**: 78% fewer
+  false alarms, at the cost of recall (0.11 to 0.07). Rules and extra checks
+  are station-specific.
+- `python src/experiment_checks.py --tag sonnet --full-system opus-v2 opus-v2-r2 opus-v2-r3 sonnet-v2`
+
 ### Logan River: learning from a technician's record
 
 The system met the record one quarter at a time (2014-2017), asking an analyst
