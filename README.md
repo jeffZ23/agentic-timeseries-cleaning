@@ -60,6 +60,19 @@ Four numbered steps, in plain language for an analyst who is not a programmer:
 | **3 · Review findings** | One reading at a time: a one-line reason it was flagged (full detail on request) and a chart to zoom from close-up to three weeks and read exact values. Answer for the reading, for its whole flagged stretch, or drag across the chart to mark just the faulty part. Batches of 10-100 questions |
 | **4 · What it learned** | Every decision and who made it, how each check was retuned, and the rules |
 
+**Demo with the answer key.** On data that ships the technician's answer key
+(the Logan River splits), step 3 adds a demo panel: *Answer this batch from the
+record* answers the questions the way the technician did (the simulated
+analyst of the experiments), and every run and batch is scored against the
+record, so the learning can be watched. Answers are recorded as the
+technician's, never the analyst's, and the panel only scores on test data, so
+test answers never reach memory. With a fresh memory folder on the training
+years:
+
+```bash
+ENVCLEAN_DOMAIN=lro python src/app.py --data data_lro_hourly/learn --knowledge knowledge_demo --llm sonnet --checks checks_lro --port 8002
+```
+
 **Two versions**, chosen at start-up. Both learn from every answer. With
 `--llm sonnet` (or `opus`), Claude also reads the answers and their reasons and
 writes them up as rules; without it nothing leaves the machine and there is no
@@ -193,6 +206,7 @@ src/
     distill.py           Claude writes answers up as rules, with safety checks
     peers.py             do the other stations move with this one?
     technician.py        simulated analyst answering from the technician record
+    scoring.py           agreement with the answer key (experiments and the demo)
   domains/               river priors: hydrology (USGS), lro (Logan River)
   llm/                   model-agnostic access (Anthropic, OpenAI-compatible)
   lro_fetch.py, lro_load.py        Logan River data and answer key
@@ -202,7 +216,7 @@ src/
   tools/learned_checks.py          the menu of extra checks, and running them
   review/check_agent.py            Claude designs checks from missed faults; search baseline
   experiment_checks.py             design, validate on 2018, test once
-tests/                   36 tests: checks, learning guarantees, the end-to-end scan, app answers
+tests/                   39 tests: checks, learning guarantees, the end-to-end scan, app answers
 ```
 
 Data, run outputs, memories and designed checks (`data_*`, `runs/`, `knowledge_*`,

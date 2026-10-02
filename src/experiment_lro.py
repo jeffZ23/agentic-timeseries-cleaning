@@ -46,11 +46,11 @@ from review.knowledge import KnowledgeBase  # noqa: E402
 from review.loop import scan  # noqa: E402
 from review.memory import MemoryStore  # noqa: E402
 from review.points import select_active_batch  # noqa: E402
+from review.scoring import score  # noqa: E402
 from review.technician import TechnicianReviewer  # noqa: E402
 from tools.session import CleaningSession  # noqa: E402
 
 KEY = ["timestamp", "sensor_id", "variable"]
-DECIDE_AT = 0.5
 
 
 def load_split(data: Path, name: str) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -62,47 +62,6 @@ def load_split(data: Path, name: str) -> tuple[pd.DataFrame, pd.DataFrame]:
 def quarters(frame: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
     q = frame["timestamp"].dt.to_period("Q")
     return [(str(period), block.reset_index(drop=True)) for period, block in frame.groupby(q)]
-
-
-def decided_anomaly(p) -> bool:
-    if p.label in ("anomaly", "normal"):
-        return p.label == "anomaly"
-    return (p.confidence or 0.0) >= DECIDE_AT
-
-
-def score(points, truth: pd.DataFrame) -> dict:
-    """Hour-level agreement with the technician, plus what it would cost a person."""
-    decided: dict[tuple, bool] = {}
-    for p in points:
-        cell = (pd.Timestamp(p.timestamp), p.sensor_id, p.variable)
-        decided[cell] = decided.get(cell, False) or decided_anomaly(p)
-
-    key = truth[truth["label"].isin(["anomaly", "clean"])]
-    cells = list(zip(key["timestamp"], key["sensor_id"], key["variable"]))
-    y = (key["label"] == "anomaly").to_numpy()
-    pred = np.array([decided.get(c, False) for c in cells])
-    flagged = np.array([c in decided for c in cells])
-
-    tp, fp, fn = int((pred & y).sum()), int((pred & ~y).sum()), int((~pred & y).sum())
-    precision = tp / (tp + fp) if tp + fp else 0.0
-    recall = tp / (tp + fn) if tp + fn else 0.0
-    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
-
-    open_points = [p for p in points if p.label is None and p.verdict == "dubious"]
-    by_var = (
-        pd.DataFrame({"variable": key["variable"].to_numpy(), "hit": pred, "y": y})
-        .query("y").groupby("variable")["hit"].mean().round(3).to_dict()
-    )
-    return {
-        "precision": round(precision, 4),
-        "recall": round(recall, 4),
-        "f1": round(f1, 4),
-        "tp": tp, "fp": fp, "fn": fn,
-        "flag_recall": round(float((flagged & y).sum() / max(1, y.sum())), 4),
-        "n_flagged_points": len(points),
-        "needs_review": len(open_points),
-        "recall_by_variable": by_var,
-    }
 
 
 def correction_error(frame: pd.DataFrame, truth: pd.DataFrame) -> dict:

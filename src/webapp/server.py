@@ -199,6 +199,9 @@ class Handler(BaseHTTPRequestHandler):
                     "writing_rules": STATE.writing_rules,
                     "units": _display_units(),
                     "batch_size": STATE.batch_size,
+                    "answers": STATE.answer_counts(),
+                    "demo": STATE.demo_info(),
+                    "progress": STATE.progress,
                 })
 
             if u.path == "/api/overview":
@@ -238,6 +241,7 @@ class Handler(BaseHTTPRequestHandler):
                     STATE.data_dir = Path(body["dataset"])
                 if body.get("reviewer"):
                     STATE.reviewer = body["reviewer"]
+                STATE.status = "running"          # before the first poll can see "ready"
                 threading.Thread(target=STATE.run_pipeline, daemon=True).start()
                 return self._send({"ok": True})
 
@@ -261,6 +265,14 @@ class Handler(BaseHTTPRequestHandler):
 
             if u.path == "/api/learn_rules":
                 return self._send(STATE.write_rules())
+
+            if u.path == "/api/autofill":
+                with STATE.lock:
+                    out = STATE.autofill()
+                names = _station_names()
+                for a in out.get("answers", []):
+                    a["station"] = names.get(a["sensor_id"], a["sensor_id"])
+                return self._send(out)
 
             if u.path == "/api/label_adjustment":
                 with STATE.lock:
@@ -347,8 +359,7 @@ def memory_view() -> dict:
         policy_notes = STATE.session.policy.summary().get("notes", [])
         policy_changes = list(getattr(STATE.session.policy, "changes", []))
 
-    fresh = sum(1 for p in STATE.points
-                if p.label_source == "human" and p.id not in STATE.distilled_ids)
+    fresh = len(STATE.answers_for_rules())
     checks = [{"name": c.get("name", ""), "description": c.get("description", ""),
                "author": c.get("author", ""), "rationale": c.get("rationale", ""),
                "track_record": c.get("track_record", {})} for c in STATE.checks]

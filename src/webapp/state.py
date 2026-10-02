@@ -10,6 +10,7 @@ loses nothing but the scroll position.
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,9 +26,15 @@ from review.points import (
     select_active_batch,
     summarize_points,
 )
+from review.scoring import score
+from review.technician import TechnicianReviewer
 from tools.session import ORIGINAL_VALUE, CleaningSession
 
 from review.loop import STAGES, scan  # noqa: E402  (shared with the experiments)
+
+# Who answered, when an answer comes from the technician's record (demo) --
+# the same name the experiments record, so the ledger reads the same either way.
+RECORD = "technician"
 
 
 @dataclass
@@ -70,6 +77,19 @@ class AppState:
     provider: object | None = None
     distilled_ids: set = field(default_factory=set)
     writing_rules: bool = False
+    # Answers given before a re-run, kept for rule-writing: the new pass
+    # recalls them from the ledger, which rule-writing does not read.
+    pending_rules: list = field(default_factory=list)
+
+    # Demo, for datasets that ship the technician's answer key (truth.csv):
+    # the record can answer the questions, and every run and batch is scored
+    # against it. Never on test data, so test answers cannot reach memory.
+    answer_key: TechnicianReviewer | None = None
+    truth: pd.DataFrame | None = None
+    split: str = ""
+    key_path: Path | None = None
+    unanswerable: set = field(default_factory=set)
+    progress: list = field(default_factory=list)
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -99,6 +119,7 @@ class AppState:
             self.message = "Loading readings"
             self.session = CleaningSession.from_csv(str(dirty))
             self.raw = self.session.frame.copy()
+            self._load_answer_key()
 
             # Memory shapes detection itself -- thresholds adjusted by past
             # verdicts, parameters pinned by rules -- then settles and re-scores
@@ -109,16 +130,102 @@ class AppState:
                 stage_log=self.stage_log,
                 checks=self.checks,
             )
+            self.pending_rules = self.answers_for_rules()
             self.points = result["points"]
             self.adjustments = result["adjustments"]
 
-            self.queue = select_active_batch(self.points, budget=self.batch_size)
+            self.queue = [p for p in select_active_batch(self.points, budget=self.batch_size)
+                          if p.id not in self.unanswerable]
+            self._checkpoint("Ran the checks")
             self.status = "ready"
             self.message = "Ready for review"
         except Exception as exc:  # surfaced in the interface, not swallowed
             self.status = "error"
             self.error = f"{type(exc).__name__}: {exc}"
             self.message = "Run failed"
+
+    # -- demo: answers from the technician's record --------------------------
+
+    def _load_answer_key(self) -> None:
+        """Load the dataset's answer key, if it has one (once per dataset)."""
+        path = self.data_dir / "truth.csv"
+        if path == self.key_path:
+            return
+        meta = self.data_dir / "metadata.json"
+        self.split = json.loads(meta.read_text()).get("split", "") if meta.exists() else ""
+        self.key_path, self.answer_key, self.truth = path, None, None
+        self.unanswerable, self.progress = set(), []
+        if not path.exists():
+            return
+        self.message = "Loading the technician's answer key"
+        cols = ["timestamp", "sensor_id", "variable", "label", "action", "code", "corrected", "raw"]
+        self.truth = pd.read_csv(path, usecols=cols, parse_dates=["timestamp"],
+                                 dtype={c: "category" for c in ("sensor_id", "variable", "label", "action")})
+        self.answer_key = TechnicianReviewer(self.truth, name=RECORD)
+
+    def demo_info(self) -> dict:
+        return {"answer_key": self.answer_key is not None, "split": self.split,
+                "autofill": self.answer_key is not None and not self.split.startswith("test")}
+
+    def _checkpoint(self, event: str) -> None:
+        """Score the current decisions against the record, for the progress table."""
+        if self.truth is None:
+            return
+        s = score(self.points, self.truth)
+        self.progress.append({
+            "event": event,
+            "answers": self.memory.stats()["n_decisions"] if self.memory is not None else 0,
+            **{k: s[k] for k in ("precision", "recall", "f1", "tp", "fp", "needs_review")},
+        })
+
+    def autofill(self) -> dict:
+        """Answer the current batch from the technician's record (demo).
+
+        The simulated analyst of the experiments (review/technician.py): for
+        each reading asked, the technician's verdict and what they did with
+        it. Readings the record cannot settle are skipped and not asked again.
+        Answers are recorded as the record's, never as the analyst's.
+        """
+        info = self.demo_info()
+        if not info["answer_key"]:
+            return {"ok": False, "error": "This dataset has no answer key."}
+        if not info["autofill"]:
+            return {"ok": False, "error": "Off on test data, so its answers never reach memory."}
+        now = _dt.datetime.now().isoformat(timespec="seconds")
+        answers, skipped = [], 0
+        for p in [p for p in self.queue[: self.batch_size] if not p.is_labeled]:
+            verdict = self.answer_key.answer(p)
+            if verdict is None:
+                self.unanswerable.add(p.id)
+                skipped += 1
+                continue
+            p.label, p.label_reason = verdict
+            p.labeled_by, p.labeled_at, p.label_source = RECORD, now, "human"
+            if self.memory is not None:
+                self.memory.record_point(p, self.session_id, source="oracle")
+            answers.append({"id": p.id, "timestamp": p.timestamp[:16], "sensor_id": p.sensor_id,
+                            "variable": p.variable, "detector": p.detector,
+                            "label": p.label, "reason": p.label_reason})
+        self.queue = [p for p in self.queue if p.id not in self.unanswerable]
+        after = self._after_answer()
+        self._checkpoint(f"Answered {len(answers)} from the record")
+        return {"ok": True, "answered": len(answers), "skipped": skipped,
+                "n_errors": sum(a["label"] == "anomaly" for a in answers),
+                "answers": answers, **after}
+
+    def answer_counts(self) -> dict:
+        """Who settled the readings decided so far."""
+        c = {"you": 0, "record": 0, "stretch": 0, "memory": 0}
+        for p in self.points:
+            if p.label is None:
+                continue
+            if p.label_source == "human":
+                c["record" if p.labeled_by == RECORD else "you"] += 1
+            elif p.label_source == "stretch":
+                c["stretch"] += 1
+            else:                                   # earlier answers, or a rule
+                c["memory"] += 1
+        return c
 
     def set_batch_size(self, n) -> dict:
         """Change how many readings a batch asks about, and rebuild the queue."""
@@ -132,6 +239,15 @@ class AppState:
         return {"ok": True, "batch_size": self.batch_size, "n_queue": len(self.queue)}
 
     # -- versions ---------------------------------------------------------------
+
+    def answers_for_rules(self) -> list[AnomalyPoint]:
+        """Answers not yet written up as rules, including those from before a re-run."""
+        if self.provider is None:
+            return []
+        fresh = {p.id: p for p in self.pending_rules if p.id not in self.distilled_ids}
+        fresh.update({p.id: p for p in self.points
+                      if p.label_source == "human" and p.id not in self.distilled_ids})
+        return list(fresh.values())
 
     def version(self) -> dict:
         names = {"claude-sonnet-5-5": "Claude Sonnet 5.5", "claude-opus-5-5": "Claude Opus 5.5"}
@@ -156,8 +272,7 @@ class AppState:
         if self.writing_rules:
             return {"ok": False, "error": "Already writing rules."}
         with self.lock:
-            fresh = [p for p in self.points
-                     if p.label_source == "human" and p.id not in self.distilled_ids]
+            fresh = self.answers_for_rules()
             if not fresh:
                 return {"ok": False, "error": "No new answers since rules were last written."}
             history = self.memory.history_digest(fresh, exclude_session=self.session_id)
@@ -312,7 +427,7 @@ class AppState:
         )
         self.queue = [p for p in self.queue if not p.is_labeled]
         if len(self.queue) < max(3, self.batch_size // 4):
-            seen = {p.id for p in self.queue}
+            seen = {p.id for p in self.queue} | self.unanswerable
             for p in select_active_batch(self.points, budget=self.batch_size):
                 if p.id not in seen:
                     self.queue.append(p)

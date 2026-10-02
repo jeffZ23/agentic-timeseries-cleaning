@@ -75,7 +75,8 @@ async function loadOverview() {
   $('#ov-source').textContent =
     `${d.source}${d.river ? ' — ' + d.river : ''}. ` +
     `${d.period[0]} to ${d.period[1]}.` +
-    (d.ground_truth ? '' : ' These are real observations, so there is no answer key — your judgement is the reference.');
+    (d.ground_truth ? ' It includes the technician\'s own decisions, which the demo in step 3 can answer with.'
+                    : ' These are real observations, so there is no answer key — your judgement is the reference.');
 
   const totalMissing = d.variables.reduce((a, v) => a + v.missing * v.n, 0) /
                        Math.max(1, d.variables.reduce((a, v) => a + v.n, 0));
@@ -126,6 +127,7 @@ async function poll() {
     $('#btn-run').textContent = 'Run the checks again';
     showFindings(s);
     markDone();
+    if (current === 'review') loadQueue();
     return;
   }
   setTimeout(poll, 700);
@@ -182,15 +184,16 @@ function markDone() {
 /* ---------- 3. review ---------- */
 async function loadQueue() {
   const [d, st] = await Promise.all([api('/api/queue?limit=8'), api('/api/status')]);
-  const sum = st.summary || {};
+  const a = st.answers || {};
   $('#rev-tiles').innerHTML = [
     tile('Waiting for you', d.total_open),
-    tile('Answered by you', sum.n_human_labeled || 0),
-    tile('Covered by your stretch answers', sum.n_stretch_applied || 0),
-    tile('Settled in earlier sessions',
-         Math.max(0, (sum.n_labeled || 0) - (sum.n_human_labeled || 0) - (sum.n_stretch_applied || 0)))
+    tile('Answered by you', a.you || 0),
+    ...(st.demo?.answer_key ? [tile('Answered from the record', a.record || 0, 'the technician\'s decisions')] : []),
+    tile('Covered by stretch answers', a.stretch || 0),
+    tile('Settled by memory', a.memory || 0, 'earlier answers and rules')
   ].join('');
   renderBatch(st.batch_size || 30);
+  renderDemo(st);
 
   if (st.status !== 'ready') {
     $('#review-cards').innerHTML =
@@ -217,6 +220,72 @@ function renderBatch(n) {
       onclick="setBatch(${k})">${k}</button>`).join('') + '</span>';
 }
 window.setBatch = async n => { await post('/api/settings', {batch_size: n}); loadQueue(); };
+
+/* ---------- demo: answers from the technician's record ----------
+   A dataset that ships the technician's answer key can answer the questions
+   itself -- the same simulated analyst the experiments use -- and every run
+   and batch is scored against the key, so learning can be watched. */
+function renderDemo(st) {
+  const d = st.demo || {}, box = $('#demo');
+  if (!d.answer_key) { box.style.display = 'none'; return; }
+  box.style.display = '';
+  $('#demo h3').textContent = d.autofill ? 'Demo: answer from the technician\'s record'
+                                         : 'Demo: scored against the technician\'s record';
+  const busy = st.status !== 'ready';
+  $('#demo-controls').innerHTML = d.autofill
+    ? `<button class="action primary" id="btn-autofill" ${busy ? 'disabled' : ''}>Answer this batch from the record</button>
+       <button class="action" id="btn-rerun" ${busy ? 'disabled' : ''}>Run the checks again</button>
+       <span class="small muted">Answers re-score similar readings at once; a re-run applies the retuned checks${st.version?.llm ? ', and the rules Claude writes in step 4' : ''}.</span>`
+    : `<span class="small muted">Answering from the record is off on test data, so its answers never reach memory.</span>`;
+  if (d.autofill) { $('#btn-autofill').onclick = autofill; $('#btn-rerun').onclick = rerun; }
+  $('#demo-progress').innerHTML = progressTable(st.progress || []);
+}
+
+function progressTable(rows) {
+  if (!rows.length) return '';
+  // Where it started, then the latest steps.
+  const shown = rows.length > 7 ? [rows[0], null, ...rows.slice(-5)] : rows;
+  const body = shown.map(x => x === null
+    ? `<tr><td colspan="6" class="muted">… ${rows.length - 6} more steps</td></tr>`
+    : `<tr><td>${x.event}</td>
+      <td class="num">${x.answers.toLocaleString()}</td>
+      <td class="num">${pct(x.precision)}</td><td class="num">${pct(x.recall)}</td>
+      <td class="num">${x.fp.toLocaleString()}</td><td class="num">${x.needs_review.toLocaleString()}</td></tr>`).join('');
+  return `<div class="table-wrap"><table>
+    <thead><tr><th>After</th><th class="num">Answers in memory</th>
+      <th class="num" title="Of the readings it treats as errors, the share the technician also marked">Precision</th>
+      <th class="num" title="Of the readings the technician marked, the share it treats as errors">Recall</th>
+      <th class="num" title="Readings it treats as errors that the technician accepted">False alarms</th>
+      <th class="num">Left for review</th></tr></thead><tbody>${body}</tbody></table></div>
+    <p class="small muted">Scored hour by hour against the technician's record of this same data.</p>`;
+}
+
+async function autofill() {
+  $('#btn-autofill').disabled = true;
+  $('#btn-autofill').textContent = 'Answering…';
+  const r = await post('/api/autofill');
+  if (!r.ok) { flash('Not answered: ' + (r.error || 'unknown error')); loadQueue(); return; }
+  const head = `The record answered ${r.answered}: ${r.n_errors} error${r.n_errors === 1 ? '' : 's'}, ` +
+    `${r.answered - r.n_errors} fine` + (r.skipped ? `; ${r.skipped} skipped, the record can't settle them` : '');
+  $('#demo-result').innerHTML = `<details><summary>${head}. Show the answers</summary>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Reading</th><th>Check</th><th>Answer</th><th>What the technician did</th></tr></thead>
+      <tbody>${r.answers.map(a => `<tr>
+        <td>${niceVar(a.variable)} · ${a.station} · ${a.timestamp}</td><td class="nowrap">${CHECK[a.detector] || a.detector}</td>
+        <td class="nowrap">${a.label === 'anomaly' ? '<span class="badge critical">Error</span>' : '<span class="badge good">Fine</span>'}</td>
+        <td>${a.reason}</td></tr>`).join('')}</tbody></table></div></details>`;
+  flash(head + (r.propagated ? `. ${r.propagated.toLocaleString()} similar readings re-scored.` : '.'));
+  loadQueue();
+}
+
+async function rerun() {
+  $('#btn-rerun').disabled = true;
+  $('#btn-autofill').disabled = true;
+  $('#btn-rerun').textContent = 'Running…';
+  $('#demo-result').innerHTML = '';
+  await post('/api/run', {});
+  poll();
+}
 
 function severity(p) {
   const c = p.confidence ?? 0.5;
