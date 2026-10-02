@@ -349,9 +349,13 @@ def memory_view() -> dict:
 
     fresh = sum(1 for p in STATE.points
                 if p.label_source == "human" and p.id not in STATE.distilled_ids)
+    checks = [{"name": c.get("name", ""), "description": c.get("description", ""),
+               "author": c.get("author", ""), "rationale": c.get("rationale", ""),
+               "track_record": c.get("track_record", {})} for c in STATE.checks]
     return {
         "stats": mem.stats() if mem else {},
         "version": STATE.version(),
+        "checks": checks,
         "n_examples": len(mem.labeled_examples()) if mem else 0,
         "answers_not_yet_in_rules": fresh,
         "writing_rules": STATE.writing_rules,

@@ -32,7 +32,8 @@ const CHECK = {
   flatline:     'Sensor stuck on one value',
   sentinel:     'Error code instead of a reading',
   impossible:   'Physically impossible value',
-  drift:        'Gauge drifting from its neighbours'
+  drift:        'Gauge drifting from its neighbours',
+  learned:      'Extra check'
 };
 const niceVar = v => LABEL[v] || v;
 const unit = v => UNITS[v] || '';
@@ -154,6 +155,7 @@ function describeStage(st) {
   if (x.episode_points_spared)     bits.push(`${x.episode_points_spared.toLocaleString()} kept as real river events`);
   if (x.series_corrected)          bits.push(`${x.series_corrected} gauges adjusted for drift`);
   if (x.series_adjusted_by_memory) bits.push(`${x.series_adjusted_by_memory} using thresholds learned from your team`);
+  if (x.checks)                    bits.push(`${x.flagged.toLocaleString()} readings flagged by ${x.checks} extra checks`);
   return bits.join(' · ') || 'no issues found';
 }
 
@@ -230,6 +232,9 @@ function summary(p) {
   const e = p.evidence || {}, u = unit(p.variable), name = niceVar(p.variable).toLowerCase();
   const n = (x, d = 2) => `${fmt(x, d)} ${u}`.trim();
   const parts = [];
+  if (p.detector === 'learned')
+    return `Extra check “${e.check_name}” flags readings when ${e.check_description}. ` +
+      `On the years it was designed on, <strong>${pct(e.check_precision)}</strong> of its flags were real faults.`;
   if (p.detector === 'sentinel')
     parts.push(`The logger wrote an error code (<strong>${fmt(p.value, 0)}</strong>) instead of a reading.`);
   else if (e.out_of_range)
@@ -272,6 +277,12 @@ function reasons(p) {
   const v = p.value, normal = e.local_median, usual = e.usual_variation;
   const n = (x, d = 2) => `${fmt(x, d)} ${u}`.trim();
 
+  if (p.detector === 'learned') {
+    out.push(`Raised by an extra check designed from faults the built-in checks missed in past records: ${e.check_description}.`);
+    if (e.check_rationale) out.push(`Why it was designed: ${e.check_rationale}`);
+    out.push(`Designed by ${e.check_author}. On the years it was designed on, ${pct(e.check_precision)} of its flags were real faults.`);
+    return out;
+  }
   if (e.out_of_range)
     out.push(`This value is outside what is physically possible for ${name}.`);
 
@@ -770,6 +781,15 @@ async function loadMemory() {
         <td class="num">${c.confirmed}</td><td class="num">${c.rejected}</td>
         <td class="num">${pct(c.reject_rate)}</td></tr>`).join('')
     : '<tr><td colspan="6" class="muted small">No decisions recorded yet.</td></tr>';
+
+  const ck = m.checks || [];
+  $('#mem-checks').innerHTML = ck.length
+    ? ck.map(c => `<div style="padding:8px 0;border-bottom:1px solid var(--line)">
+        <div><strong>${c.name}</strong>: flags ${c.description}</div>
+        <div class="small muted">${c.rationale ? c.rationale + ' · ' : ''}designed by ${c.author} ·
+          on past records ${pct(c.track_record.precision)} of its flags were real faults
+          (${(c.track_record.catches || 0).toLocaleString()} faults caught)</div></div>`).join('')
+    : '<p class="muted small">None loaded. Start the app with <code>--checks</code> and a folder of checks.</p>';
 
   $('#mem-examples').innerHTML = `<div class="big-number">${(m.n_examples || 0).toLocaleString()}</div>
     <div class="muted small">answered flags it compares new flags against</div>`;

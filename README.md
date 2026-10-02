@@ -11,6 +11,9 @@ check it.
 3. **Learning** uses every answer: a check people keep turning down becomes
    stricter, new flags lean the way similar answered ones went, and optionally
    Claude writes the answers up as readable rules.
+4. **New checks**: Claude studies the faults the built-in checks miss in past
+   records and designs extra checks for them, testing and revising each one
+   against those records before it is used.
 
 It runs locally (Python standard library web server, no framework) and keeps an
 audit trail of every decision, who made it, and what it changed.
@@ -40,7 +43,7 @@ The application, in either of its two versions:
 
 ```bash
 ENVCLEAN_DOMAIN=lro python src/app.py --data data_lro_hourly/test_later_year --knowledge knowledge_lro_nollm
-ENVCLEAN_DOMAIN=lro python src/app.py --data data_lro_hourly/test_later_year --knowledge knowledge_lro_llm --llm sonnet --port 8001
+ENVCLEAN_DOMAIN=lro python src/app.py --data data_lro_hourly/test_later_year --knowledge knowledge_lro_llm --llm sonnet --checks checks_lro --port 8001
 ```
 
 Then open http://127.0.0.1:8000. The `--llm` version needs `ANTHROPIC_API_KEY`.
@@ -100,6 +103,41 @@ while learning) was used once at the end.
 reprints the table with ranges and cost; `python src/plot_lro.py ...` draws the
 learning curves.
 
+### Claude designs checks for the faults the built-in checks miss
+
+The built-in checks ever flag only 10-39% of technician-marked hours. For each
+measurement, Claude (Sonnet 5.5) was shown the faults they missed in the
+2014-2017 record, summarised as evidence next to normal readings, and proposed
+checks from a fixed menu (`tools/learned_checks.py`: nine check types such as
+"far from its 1-week normal", "daily cycle lost", "water near freezing", each
+with bounded settings, a minimum duration, and optional stations and months).
+Each proposal was run on the record and the results went back to Claude, for
+four rounds; a check was kept only if at least half its new flags were real
+faults. A plain search over the same menu (2,736 combinations per measurement,
+against Claude's ~25) is the baseline. Test data used once:
+
+| Test set | With the learned memory | Precision | Recall | F1 | False alarms | Needs review |
+|---|---|---|---|---|---|---|
+| 2019, same sites | built-in checks | 0.73 | 0.36 | 0.48 | 1,288 | 3,948 |
+| | **+ Claude's 25 checks** | **0.73** | **0.50** | **0.60** | 1,823 | 5,915 |
+| | + 48 search checks | 0.42 | 0.58 | 0.49 | 7,615 | 12,575 |
+| Blacksmith Fork, unseen | built-in checks | 0.43 | 0.07 | 0.12 | 445 | 517 |
+| | + Claude's checks | 0.43 | 0.07 | 0.12 | 445 | 517 |
+| | + search checks | 0.22 | 0.09 | 0.13 | 1,484 | 1,656 |
+
+- On a later year, Claude's checks raise recall from 0.36 to 0.50 at unchanged
+  precision -- the best F1 of any configuration. The search catches more but
+  at six times the false alarms and three times the review work.
+- They do not transfer to a new site: nearly all are tied to the stations they
+  were designed on (ice at Tony Grove, a low-flow exposed sensor at Mendon).
+  A new site needs checks designed from its own history.
+- No check helped dissolved oxygen or water temperature: those missed faults are
+  not visible in the readings.
+- Design cost: 24 calls, $0.76. `python src/experiment_checks.py --tag NAME`.
+
+The accepted checks run as an extra detection stage (`--checks` in the app);
+their flags say which check raised them and its track record.
+
 ### USGS Illinois River: our flags against USGS's review
 
 USGS had approved 99.3% of the 2024 readings, after its own staff corrected
@@ -137,10 +175,14 @@ src/
   experiment_lro.py                the development cycle (learn, validate, test once)
   summarize_lro.py, plot_lro.py    results table with spread and cost; learning curves
   hydro_fetch.py, compare_usgs.py  USGS data and the comparison with USGS codes
-tests/                   32 tests: checks, learning guarantees, the end-to-end scan, app answers
+  tools/learned_checks.py          the menu of extra checks, and running them
+  review/check_agent.py            Claude designs checks from missed faults; search baseline
+  experiment_checks.py             design, validate on 2018, test once
+tests/                   36 tests: checks, learning guarantees, the end-to-end scan, app answers
 ```
 
-Data and run outputs (`data_*`, `runs/`, `knowledge_*`) are not in git.
+Data, run outputs, memories and designed checks (`data_*`, `runs/`, `knowledge_*`,
+`checks_*`) are not in git.
 
 ## Tests
 

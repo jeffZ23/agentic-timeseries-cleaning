@@ -20,3 +20,4 @@ secrets.*
 # Local tooling
 .DS_Store
 .claude/
+checks_*/

@@ -40,6 +40,7 @@ REVIEWABLE_FLAGS = {
     "flag_impossible": "impossible",
     "flag_spike": "spike",
     "flag_flatline": "flatline",
+    "flag_learned": "learned",
 }
 
 # Findings that are about a whole SEGMENT of a series, not a point. Calibration
@@ -64,6 +65,7 @@ DETECTOR_PRIORS = {
     "flatline": 0.70,
     "spike": 0.60,
     "drift": 0.50,
+    "learned": 0.50,      # replaced by the check's own track record
 }
 
 AUTO_CONFIRM = 0.90   # at or above this, do not spend expert time
@@ -284,6 +286,8 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
         )
 
         dz = block["spike_z"].to_numpy(dtype=float) if "spike_z" in block else None
+        lc = block["learned_check"].to_numpy() if "learned_check" in block else None
+        checks = session.learned_checks or {}
         dmed = block["spike_local_median"].to_numpy(dtype=float) if "spike_local_median" in block else None
 
         for flag_col in present:
@@ -340,6 +344,7 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
                         "hour": int(pd.Timestamp(stamps[i]).hour),
                         "month": int(pd.Timestamp(stamps[i]).month),
                         "out_of_range": bool(value is not None and (value < lo or value > hi)),
+                        **(_check_evidence(checks.get(lc[i])) if detector == "learned" and lc is not None else {}),
                         "peer_agreement": agreement.get((sensor, variable), {}).get("agreement"),
                         "peers_informative": bool(
                             agreement.get((sensor, variable), {}).get("informative", False)
@@ -365,10 +370,27 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
     return points
 
 
+def _check_evidence(check: dict | None) -> dict:
+    """What a review card says about the extra check that raised a flag."""
+    if not check:
+        return {}
+    record = check.get("track_record") or {}
+    return {"check_id": check["id"], "check_name": check.get("name", ""),
+            "check_description": check.get("description", ""),
+            "check_rationale": check.get("rationale", ""),
+            "check_author": check.get("author", ""),
+            "check_precision": record.get("precision")}
+
+
 def prior_confidence(p: AnomalyPoint) -> float:
     """Confidence from physics and evidence alone, before any expert input."""
     c = DETECTOR_PRIORS.get(p.detector, 0.5)
     ev = p.evidence
+
+    if p.detector == "learned":
+        # An extra check is as good as its track record on the years it was
+        # designed on -- bounded, so no check is ever treated as certain.
+        return float(min(0.85, max(0.3, ev.get("check_precision") or 0.5)))
 
     if ev.get("out_of_range"):
         c = max(c, 0.95)

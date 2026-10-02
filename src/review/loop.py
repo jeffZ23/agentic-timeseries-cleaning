@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import tools as T
 from review.points import extract_adjustments, extract_points, propagate_labels
+from tools.learned_checks import apply_learned_checks
 
 # The detection stages, in the order they must run. Named for a reader who is
 # not a programmer: these strings appear verbatim in the interface.
@@ -59,6 +60,7 @@ def scan(
     on_stage=None,
     stage_log: list | None = None,
     prior_weight: float = 1.0,
+    checks: list | None = None,
 ) -> dict:
     """Detect with what memory has learned, then settle and score the findings.
 
@@ -80,6 +82,13 @@ def scan(
             "label": human,
             "summary": {k: v for k, v in summary.items() if k not in ("step", "tool")},
         })
+
+    if checks:
+        label = "Run the extra checks designed from past missed faults"
+        if on_stage:
+            on_stage(label)
+        summary = apply_learned_checks(session, checks)
+        stage_log.append({"stage": "learned_checks", "label": label, "summary": summary})
 
     points = extract_points(session)
     adjustments = extract_adjustments(session)

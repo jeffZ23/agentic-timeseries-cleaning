@@ -63,6 +63,8 @@ class AppState:
     # Readings asked per batch. The queue refills from the next most useful
     # readings as it runs low, so this sets the size of a sitting, not a limit.
     batch_size: int = 30
+    # Extra checks designed from past missed faults (tools/learned_checks.py).
+    checks: list = field(default_factory=list)
 
     llm_model: str | None = None
     provider: object | None = None
@@ -105,6 +107,7 @@ class AppState:
                 self.session, self.memory, self.knowledge,
                 on_stage=lambda human: setattr(self, "message", human),
                 stage_log=self.stage_log,
+                checks=self.checks,
             )
             self.points = result["points"]
             self.adjustments = result["adjustments"]

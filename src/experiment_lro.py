@@ -123,9 +123,9 @@ def correction_error(frame: pd.DataFrame, truth: pd.DataFrame) -> dict:
     }
 
 
-def evaluate(readings, truth, memory, knowledge, prior_weight: float = 3.0) -> dict:
+def evaluate(readings, truth, memory, knowledge, prior_weight: float = 3.0, checks=None) -> dict:
     session = CleaningSession(frame=readings.copy())
-    out = scan(session, memory, knowledge, prior_weight=prior_weight)
+    out = scan(session, memory, knowledge, prior_weight=prior_weight, checks=checks)
     return {**score(out["points"], truth),
             "correction": correction_error(session.frame, truth),
             "policy_notes": out["policy_notes"],

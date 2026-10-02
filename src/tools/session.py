@@ -48,6 +48,9 @@ class CleaningSession:
     # Per (sensor, variable): does the rest of the network track this station?
     # Filled by point extraction; read by the interface.
     peer_info: dict | None = None
+    # Extra checks designed from past missed faults (tools/learned_checks.py),
+    # by id, so a flagged reading can say which check raised it and its record.
+    learned_checks: dict | None = None
 
     def detector_params(self, detector: str, sensor_id: str, variable: str, **defaults) -> dict:
         """Effective parameters for one series, honouring any memory override."""

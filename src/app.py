@@ -23,6 +23,8 @@ def main() -> None:
     ap.add_argument("--reviewer", default="analyst", help="name recorded against decisions")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--checks", default=None,
+                    help="folder of extra checks designed from past missed faults (JSON files)")
     ap.add_argument("--batch-size", type=int, default=30,
                     help="readings asked per review batch (changeable on the review page)")
     ap.add_argument(
@@ -36,6 +38,9 @@ def main() -> None:
     STATE.knowledge_dir = Path(args.knowledge)
     STATE.reviewer = args.reviewer
     STATE.batch_size = args.batch_size
+    if args.checks:
+        from tools.learned_checks import load_checks
+        STATE.checks = load_checks(args.checks)
     STATE.llm_model = MODELS[args.llm]
     if STATE.llm_model:
         from llm.registry import make_provider
