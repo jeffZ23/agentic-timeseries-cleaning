@@ -58,6 +58,7 @@ function show(view) {
   $$('nav.steps button').forEach(b =>
     b.setAttribute('aria-current', String(b.dataset.view === view)));
   if (view === 'overview') loadOverview();
+  if (view === 'run')      loadCriteria();
   if (view === 'review')   loadQueue();
   if (view === 'memory')   loadMemory();
 }
@@ -86,6 +87,7 @@ async function loadOverview() {
     tile('Measurements', d.variables.length),
     tile('Missing readings', pct(totalMissing), 'gaps in the record')
   ].join('');
+  loadTimeline();
 
   $('#ov-gauges tbody').innerHTML = d.gauges.map(g => `
     <tr><td><strong>${g.name}</strong><div class="small muted">${g.sensor_id}</div></td>
@@ -98,6 +100,125 @@ async function loadOverview() {
     <td class="num">${v.n.toLocaleString()}</td><td class="num">${pct(v.missing)}</td>
     <td class="num">${fmt(v.min, 2)}</td><td class="num">${fmt(v.max, 2)}</td></tr>`).join('');
 }
+/* ---------- the whole record, faulty hours in red ----------
+   Every station's full record of one measurement, binned to about one column
+   per pixel (each column keeps its lowest and highest reading, so a one-hour
+   spike survives). Red: what the technician marked, or what the checks flag. */
+const TL = {variable: '', marks: 'record'};
+
+async function loadTimeline() {
+  const d = await api(`/api/timeline?variable=${TL.variable}&marks=${TL.marks}`);
+  if (!d.ok) { $('#tl-panel').style.display = 'none'; return; }
+  $('#tl-panel').style.display = '';
+  Object.assign(TL, {variable: d.variable, marks: d.marks, data: d});
+  const seg = (items, on, fn) => `<span class="seg-group">${items.map(([k, label, ok, tip]) =>
+    `<button class="seg ${k === on ? 'on' : ''}" aria-pressed="${k === on}" ${ok === false ? 'disabled' : ''}
+       title="${tip || ''}" onclick="${fn}('${k}')">${label}</button>`).join('')}</span>`;
+  $('#tl-controls').innerHTML =
+    seg(d.variables.map(x => [x, niceVar(x).replace(' (cloudiness)', '')]), d.variable, 'tlVariable') +
+    seg([['record', 'What the technician fixed', d.sources.record, 'The answer key: hours the technician marked as faulty'],
+         ['checks', 'What the checks flag', d.sources.checks, d.sources.checks ? 'Hours the checks flagged in the latest run' : 'Run the checks in step 2 first']],
+        d.marks, 'tlMarks');
+  const marked = d.stations.reduce((a, s) => a + s.n_marked, 0);
+  const hours = d.stations.reduce((a, s) => a + s.n_hours, 0);
+  $('#tl-note').innerHTML = `${niceVar(d.variable)}, ${d.t0.slice(0, 10)} to ${d.t1.slice(0, 10)}. ` +
+    `<span class="key-red">Red</span>: ${marked.toLocaleString()} hours ` +
+    (d.marks === 'record' ? 'the technician marked as faulty in their record'
+                          : 'the checks flagged in the latest run (how: step 2)') +
+    ` — ${pct(marked / Math.max(1, hours))} of readings. Hover to read dates and values.`;
+  $('#tl-charts').innerHTML = d.stations.map((s, i) => tlChart(s, d, i)).join('') + tlAxis(d);
+  $$('svg.tl').forEach(tlHover);
+}
+window.tlVariable = k => { TL.variable = k; loadTimeline(); };
+window.tlMarks = k => { TL.marks = k; loadTimeline(); };
+
+const TLW = 900, TLP = 8, TLTOP = 18, TLAX = 70;
+const tlX = (i, n) => TLP + i / (n - 1) * (TLW - TLP * 2);
+
+function tlChart(s, d, k) {
+  const n = d.bins, Y = val => TLAX - (val - s.lo) / ((s.hi - s.lo) || 1) * (TLAX - TLTOP);
+  const w = Math.max(1.4, (TLW - TLP * 2) / n + 0.3);
+  const cols = (arr, minH) => arr.map(([a, b], i) => {
+    if (a === null) return '';
+    const y1 = Y(b), y2 = Math.max(Y(a), y1 + minH);
+    return `M${tlX(i, n).toFixed(1)} ${y1.toFixed(1)}V${y2.toFixed(1)}`;
+  }).join('');
+  const rug = s.rug.map((c, i) => c ? `M${tlX(i, n).toFixed(1)} ${TLAX + 3}v5` : '').join('');
+  const u = d.unit;
+  return `<div class="tl-wrap"><svg class="tl" data-k="${k}" viewBox="0 0 ${TLW} ${TLAX + 10}" role="img"
+      aria-label="${s.name}: whole record of ${niceVar(d.variable)}, ${s.n_marked} hours marked in red">
+    <text x="${TLP}" y="12" font-size="12" font-weight="600" fill="var(--text-primary)">${s.name}</text>
+    <text x="${TLW - TLP}" y="12" font-size="11" text-anchor="end" fill="var(--text-secondary)">${
+      s.n_marked.toLocaleString()} hours red (${pct(s.n_marked / Math.max(1, s.n_hours))}) · ${fmt(s.lo, 1)}–${fmt(s.hi, 1)} ${u}</text>
+    <line x1="${TLP}" y1="${TLAX}" x2="${TLW - TLP}" y2="${TLAX}" stroke="var(--line-strong)"/>
+    <path d="${cols(s.env, 0.8)}" stroke="var(--series-1)" stroke-width="${w.toFixed(2)}" opacity=".8"/>
+    <path d="${cols(s.red, 1.5)}" stroke="var(--critical)" stroke-width="${Math.max(2.2, w).toFixed(2)}"/>
+    <path d="${rug}" stroke="var(--critical)" stroke-width="1.4"/>
+    <line class="tl-x" x1="0" x2="0" y1="${TLTOP}" y2="${TLAX + 8}" stroke="var(--text-primary)" opacity=".5" style="display:none"/>
+  </svg><div class="tip"></div></div>`;
+}
+
+function tlAxis(d) {
+  const t0 = new Date(d.t0.replace(' ', 'T')), t1 = new Date(d.t1.replace(' ', 'T'));
+  const span = t1 - t0, ticks = [], years = span > 400 * 864e5;
+  const c = new Date(t0.getFullYear(), years ? 0 : t0.getMonth(), 1);
+  while (c <= t1) {
+    if (c >= t0) ticks.push([(c - t0) / span, years ? c.getFullYear() : MONTHS[c.getMonth()]]);
+    years ? c.setFullYear(c.getFullYear() + 1) : c.setMonth(c.getMonth() + 1);
+  }
+  return `<svg class="tl-axis" viewBox="0 0 ${TLW} 18" aria-hidden="true">${ticks.map(([f, l]) => {
+    const x = TLP + f * (TLW - TLP * 2);
+    return `<line x1="${x}" y1="0" x2="${x}" y2="5" stroke="var(--text-secondary)"/>
+      <text x="${x + 3}" y="15" font-size="11" fill="var(--text-secondary)">${l}</text>`; }).join('')}</svg>`;
+}
+
+function tlHover(svg) {
+  const d = TL.data, s = d.stations[+svg.dataset.k], n = d.bins;
+  const tip = svg.parentElement.querySelector('.tip'), line = svg.querySelector('.tl-x');
+  const t0 = new Date(d.t0.replace(' ', 'T')).getTime(), t1 = new Date(d.t1.replace(' ', 'T')).getTime();
+  const day = ms => new Date(ms).toISOString().slice(0, 10);
+  svg.addEventListener('pointermove', e => {
+    const r = svg.getBoundingClientRect(), x = (e.clientX - r.left) / r.width * TLW;
+    const i = Math.max(0, Math.min(n - 1, Math.round((x - TLP) / (TLW - TLP * 2) * (n - 1))));
+    const step = (t1 - t0) / (n - 1), [a, b] = s.env[i];
+    line.setAttribute('x1', tlX(i, n)); line.setAttribute('x2', tlX(i, n)); line.style.display = '';
+    tip.innerHTML = `<div class="tip-time">${day(t0 + (i - 0.5) * step)} to ${day(t0 + (i + 0.5) * step)}</div>` +
+      `<div>${a === null ? 'No readings' : `Readings ${fmt(a, 2)}–${fmt(b, 2)} ${d.unit}`}</div>` +
+      (s.rug[i] ? `<div class="tip-flag">${s.rug[i]} hour${s.rug[i] === 1 ? '' : 's'} marked red</div>` : '');
+    tip.style.display = 'block';
+    const px = tlX(i, n) / TLW * r.width;
+    tip.style.left = Math.max(0, px + 14 + tip.offsetWidth > r.width ? px - 14 - tip.offsetWidth : px + 14) + 'px';
+  });
+  svg.addEventListener('pointerleave', () => { tip.style.display = 'none'; line.style.display = 'none'; });
+}
+
+/* ---------- step 2: the criteria a reading is flagged by ---------- */
+async function loadCriteria() {
+  if ($('#criteria').dataset.done) return;
+  const c = await api('/api/criteria');
+  const P = c.params, pr = k => `${Math.round((c.priors[k] ?? 0.5) * 100)}%`;
+  const ranges = c.ranges.map(r => `${niceVar(r.variable).replace(' (cloudiness)', '')} ${fmt(r.lo, 1)} to ${fmt(r.hi, 1)} ${r.unit}`.trim()).join('; ');
+  const rows = [
+    [CHECK.sentinel, `The logger wrote an error code (${c.sentinels.join(', ')}) instead of a reading.`, pr('sentinel')],
+    [CHECK.impossible, `The value is outside what is physically possible: ${ranges}.`, pr('impossible')],
+    [CHECK.flatline, `Exactly the same value for at least <strong>${P.flatline.min_run} hours</strong> in a row. Real calm periods still change in the last digit.`,
+     `${pr('flatline')}; +15 points if the other stations kept changing, −15 if they were also still`],
+    [CHECK.spike, `More than <strong>${fmt(P.spike.n_sigma)}×</strong> its usual spread (median absolute deviation) away from its own ${P.spike.window}-hour rolling median. ` +
+      `A run of 3+ such hours that most other stations share is kept as a real river event (storm, snowmelt).`,
+     `${pr('spike')}; higher for big departures the other stations don't share, lower when they do`],
+    [CHECK.drift, `A step or slow trend of at least ${fmt(P.drift.min_offset)} units against the other stations, checked only where stations normally move together.`, pr('drift')],
+  ];
+  if (c.n_checks) rows.push([CHECK.learned + 's', `${c.n_checks} checks Claude designed from faults the built-in checks missed in past records.`,
+    'its own hit rate on past records (30–85%)']);
+  $('#criteria').innerHTML = `<div class="table-wrap"><table>
+    <thead><tr><th>Check</th><th>Flags a reading when</th><th>Starting confidence it is an error</th></tr></thead>
+    <tbody>${rows.map(r => `<tr><td class="nowrap"><strong>${r[0]}</strong></td><td>${r[1]}</td><td>${r[2]}</td></tr>`).join('')}</tbody></table></div>
+    <p class="small muted" style="margin-top:10px">At ${Math.round(c.auto_confirm * 100)}% or more a flag is treated as an error without asking;
+    at ${Math.round(c.auto_dismiss * 100)}% or less it is dismissed; everything in between waits for review in step 3.
+    Your answers then make checks stricter where people keep turning them down, and move these confidences.</p>`;
+  $('#criteria').dataset.done = '1';
+}
+
 const tile = (label, value, sub) =>
   `<div class="tile"><div class="label">${label}</div><div class="value">${value}</div>` +
   (sub ? `<div class="sub">${sub}</div>` : '') + `</div>`;

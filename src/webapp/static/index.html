@@ -29,6 +29,15 @@
       <div class="tiles" id="ov-tiles"></div>
     </div>
 
+    <div class="panel" id="tl-panel">
+      <div class="row-between">
+        <h2>The whole record</h2>
+        <div class="tl-controls" id="tl-controls"></div>
+      </div>
+      <p class="muted small" id="tl-note"></p>
+      <div id="tl-charts"></div>
+    </div>
+
     <div class="panel">
       <h2>Monitoring stations</h2>
       <p class="muted small">Listed in order down the river. Each station is
@@ -66,6 +75,12 @@
         <span class="small muted" id="run-status">Not started.</span>
       </div>
       <div id="run-error"></div>
+    </div>
+    <div class="panel">
+      <h2>How a reading gets flagged, before anyone answers</h2>
+      <p class="muted small">Fixed rules from hydrology and instrument behaviour. Each
+         flag starts with a confidence; nothing has been learned yet.</p>
+      <div id="criteria"></div>
     </div>
     <div class="panel" id="stage-panel" style="display:none">
       <h2>Progress</h2>

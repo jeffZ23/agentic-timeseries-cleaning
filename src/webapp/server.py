@@ -207,6 +207,12 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/overview":
                 return self._send(overview())
 
+            if u.path == "/api/timeline":
+                return self._send(timeline(q.get("variable", [""])[0], q.get("marks", ["record"])[0]))
+
+            if u.path == "/api/criteria":
+                return self._send(criteria())
+
             if u.path == "/api/queue":
                 limit = int(q.get("limit", ["12"])[0])
                 out = []
@@ -330,6 +336,151 @@ def overview() -> dict:
         "n_rows": int(len(df)),
         "gauges": gauges,
         "variables": sorted(per_var, key=lambda x: x["variable"]),
+    }
+
+
+# --------------------------------------------------------------------------
+# The whole record at a glance (step 1)
+# --------------------------------------------------------------------------
+
+TIMELINE_BINS = 700          # columns per chart: about one per pixel
+_CACHE: dict = {}
+
+
+def _cached(name: str, load):
+    """One copy per dataset of what the timeline reads; reloaded when it changes."""
+    if _CACHE.get("dir") != STATE.data_dir:
+        _CACHE.clear()
+        _CACHE["dir"] = STATE.data_dir
+    if name not in _CACHE:
+        _CACHE[name] = load()
+    return _CACHE[name]
+
+
+def _readings() -> pd.DataFrame:
+    return _cached("readings", lambda: pd.read_csv(
+        STATE.data_dir / "dirty.csv", parse_dates=["timestamp"], dtype={"sensor_id": str}))
+
+
+def _record_marks() -> pd.DataFrame | None:
+    """Hours the technician marked as faulty, when the dataset has an answer key."""
+    path = STATE.data_dir / "truth.csv"
+    if not path.exists():
+        return None
+
+    def load():
+        t = (STATE.truth if STATE.truth is not None and STATE.key_path == path
+             else pd.read_csv(path, usecols=["timestamp", "sensor_id", "variable", "label"],
+                              parse_dates=["timestamp"], dtype={"sensor_id": str}))
+        t = t[t["label"] == "anomaly"][["timestamp", "sensor_id", "variable"]]
+        return t.astype({"sensor_id": str, "variable": str})
+    return _cached("record", load)
+
+
+def _check_marks() -> pd.DataFrame | None:
+    """Hours any check flagged in the last run (before anyone answered)."""
+    s = STATE.session
+    if s is None:
+        return None
+    df = s.frame
+    cols = [c for c in REVIEWABLE_FLAGS if c in df.columns]
+    if not cols:
+        return df.iloc[:0][["timestamp", "sensor_id", "variable"]]
+    return df.loc[df[cols].any(axis=1), ["timestamp", "sensor_id", "variable"]].astype(
+        {"sensor_id": str, "variable": str})
+
+
+def timeline(variable: str, marks: str) -> dict:
+    """Every station's whole record of one measurement, with faulty hours marked.
+
+    Binned to about one column per pixel: each column keeps the lowest and
+    highest reading in it, so a one-hour spike survives the binning. Error
+    codes and impossible values are left out of the line (they would flatten
+    it) but still count, and show, as marked hours.
+    """
+    import domain
+
+    path = STATE.data_dir / "dirty.csv"
+    if not path.exists():
+        return {"ok": False, "error": f"no dataset at {path}"}
+    df = _readings()
+    variables = sorted(df["variable"].unique())
+    if variable not in variables:
+        variable = next((v for v in ("stage", "gage_height", "turbidity") if v in variables), variables[0])
+    record = _record_marks()
+    sources = {"record": record is not None, "checks": STATE.session is not None}
+    if not sources.get(marks):
+        marks = "record" if sources["record"] else "checks"
+    mark = record if marks == "record" else _check_marks()
+
+    t0, t1 = df["timestamp"].min(), df["timestamp"].max()
+    span = max(1.0, (t1 - t0).total_seconds())
+    lo_ok, hi_ok = domain.VALID_RANGES.get(variable, (-np.inf, np.inf))
+    block = df[df["variable"] == variable]
+    if mark is not None:
+        hit = mark[mark["variable"] == variable].assign(_m=True)
+        block = block.merge(hit, on=["timestamp", "sensor_id", "variable"], how="left")
+        block["_m"] = block["_m"].fillna(False).astype(bool)
+    else:
+        block = block.assign(_m=False)
+
+    meta = {}
+    mp = STATE.data_dir / "metadata.json"
+    if mp.exists():
+        meta = {s["site_no"]: s for s in json.loads(mp.read_text()).get("sites", [])}
+    names = _station_names()
+
+    def r(x):
+        return None if x is None or not np.isfinite(x) else float(f"{x:.4g}")
+
+    stations = []
+    for sensor, g in block.groupby("sensor_id"):
+        v = g["value"].astype(float)
+        bad = v.isin(domain.SENTINEL_CODES) | (v < lo_ok) | (v > hi_ok)
+        ok = v.where(~bad)
+        if ok.notna().any():
+            lo, hi = np.nanquantile(ok, 0.005), np.nanquantile(ok, 0.995)
+        else:
+            lo, hi = 0.0, 1.0
+        pad = (hi - lo) * 0.08 or 1.0
+        lo, hi = max(lo - pad, lo_ok), hi + pad      # no room below what is possible
+        col = ((g["timestamp"] - t0).dt.total_seconds() / span * (TIMELINE_BINS - 1)).round().astype(int)
+        env = ok.groupby(col).agg(["min", "max"]).reindex(range(TIMELINE_BINS))
+        red_v = v.where(~bad, np.where(v > hi, hi, lo)).clip(lo, hi).where(g["_m"])
+        red = red_v.groupby(col).agg(["min", "max"]).reindex(range(TIMELINE_BINS))
+        rug = g["_m"].groupby(col).sum().reindex(range(TIMELINE_BINS), fill_value=0)
+        stations.append({
+            "sensor_id": sensor,
+            "name": names.get(sensor, sensor),
+            "order": meta.get(sensor, {}).get("order", 99),
+            "lo": r(lo), "hi": r(hi),
+            "env": [[r(a), r(b)] for a, b in env.to_numpy()],
+            "red": [[r(a), r(b)] for a, b in red.to_numpy()],
+            "rug": [int(x) for x in rug.to_numpy()],
+            "n_hours": int(v.notna().sum()),
+            "n_marked": int(g["_m"].sum()),
+        })
+    stations.sort(key=lambda s: (s["order"], s["sensor_id"]))
+    return {"ok": True, "variable": variable, "variables": variables, "marks": marks,
+            "sources": sources, "t0": str(t0), "t1": str(t1), "bins": TIMELINE_BINS,
+            "unit": _display_units().get(variable, ""), "stations": stations}
+
+
+def criteria() -> dict:
+    """How readings are flagged before anyone has answered anything."""
+    import domain
+    from review.loop import DEFAULT_PARAMS
+    from review.points import AUTO_CONFIRM, AUTO_DISMISS, DETECTOR_PRIORS
+
+    units = _display_units()
+    return {
+        "params": DEFAULT_PARAMS,
+        "priors": DETECTOR_PRIORS,
+        "auto_confirm": AUTO_CONFIRM, "auto_dismiss": AUTO_DISMISS,
+        "sentinels": list(domain.SENTINEL_CODES),
+        "ranges": [{"variable": v, "lo": lo, "hi": hi, "unit": units.get(v, "")}
+                   for v, (lo, hi) in domain.VALID_RANGES.items()],
+        "n_checks": len(STATE.checks),
     }
 
 

@@ -55,8 +55,8 @@ Four numbered steps, in plain language for an analyst who is not a programmer:
 
 | Step | What it shows |
 |---|---|
-| **1 · The data** | Which stations, what they measure, how complete the record is |
-| **2 · Find problems** | Runs the checks and reports what each found. Nothing is changed yet |
+| **1 · The data** | Which stations, what they measure, how complete the record is, and every station's whole record of one measurement with faulty hours in red: what the technician fixed (when there is an answer key) or what the checks flag |
+| **2 · Find problems** | The rules each check flags by and the confidence each flag starts with, before anyone answers; then runs the checks and reports what each found. Nothing is changed yet |
 | **3 · Review findings** | One reading at a time: a one-line reason it was flagged (full detail on request) and a chart to zoom from close-up to three weeks and read exact values. Answer for the reading, for its whole flagged stretch, or drag across the chart to mark just the faulty part. Batches of 10-100 questions |
 | **4 · What it learned** | Every decision and who made it, how each check was retuned, and the rules |
 

@@ -241,3 +241,12 @@ input.reason { width: 100%; margin-top: 10px; padding: 8px 10px; font: inherit; 
 #demo-progress { margin-top: 12px; }
 .demo td.nowrap { white-space: nowrap; }
 #demo-progress p { margin: 6px 0 0; }
+
+/* ---------- the whole record (step 1) ---------- */
+.tl-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+.seg:disabled { opacity: .45; cursor: not-allowed; }
+.tl-wrap { position: relative; margin-top: 6px; }
+svg.tl { display: block; width: 100%; height: auto; cursor: crosshair; }
+svg.tl-axis { display: block; width: 100%; height: auto; }
+.key-red { color: var(--critical); font-weight: 600; }
+td.nowrap { white-space: nowrap; }
