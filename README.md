@@ -125,7 +125,7 @@ run per arm, no LLM, test data untouched.
 |---|---|---|---|---|---|---|
 | Nothing: the front scan stands | 477 | 11,384 | 0.098 | never | 267 (56%) | 0.60 / 747 |
 | Re-score similar flags | 476 | 7,766 | 0.081 | never | 144 (30%) | 0.34 / 2,260 |
-| Re-scan with what was learned | 476 | 3,349 | 0.065 | 476 | 140 (29%) | 0.62 / 653 |
+| Re-scan with what was learned | 476 | 3,349 | 0.065 | 416 | 140 (29%) | 0.62 / 653 |
 | **+ ask later about repeats** (the app) | 452 | **1,263** | 0.066 | 179 | **48 (11%)** | **0.78 / 273** |
 | + one quarter at a time | 445 | 1,624 | 0.067 | 118 | 79 (18%) | 0.79 / 259 |
 
