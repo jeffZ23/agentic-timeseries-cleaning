@@ -202,6 +202,11 @@ class Handler(BaseHTTPRequestHandler):
                     "answers": STATE.answer_counts(),
                     "demo": STATE.demo_info(),
                     "progress": STATE.progress,
+                    "update": {
+                        "answers_since": STATE.answers_since_update,
+                        "last": _named(STATE.last_update),
+                        "walk": STATE.walk, "period": STATE.period,
+                    },
                 })
 
             if u.path == "/api/overview":
@@ -251,23 +256,39 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=STATE.run_pipeline, daemon=True).start()
                 return self._send({"ok": True})
 
+            if u.path in ("/api/label", "/api/label_range", "/api/autofill") and STATE.status == "running":
+                return self._send({"ok": False, "error": "The timeline is updating; try again in a moment."})
+
             if u.path == "/api/label":
                 with STATE.lock:
                     scope = "stretch" if body.get("scope") == "stretch" else "point"
-                    return self._send(STATE.label_point(
+                    return self._send(_start_update_if_due(STATE.label_point(
                         body.get("id", ""), body.get("label", ""),
-                        body.get("reason", ""), scope=scope))
+                        body.get("reason", ""), scope=scope)))
 
             if u.path == "/api/settings":
                 with STATE.lock:
+                    if "walk" in body:
+                        return self._send(STATE.set_walk(body["walk"]))
                     return self._send(STATE.set_batch_size(body.get("batch_size", 30)))
+
+            if u.path == "/api/update":
+                if STATE.status == "running":
+                    return self._send({"ok": False, "error": "already running"})
+                return self._send(_start_update_if_due({"ok": True, "update_due": True}))
+
+            if u.path == "/api/rule_disabled":
+                if STATE.status == "running":
+                    return self._send({"ok": False, "error": "The timeline is updating; try again in a moment."})
+                return self._send(_start_update_if_due(STATE.set_rule_disabled(
+                    body.get("id", ""), bool(body.get("disabled", True)))))
 
             if u.path == "/api/label_range":
                 with STATE.lock:
-                    return self._send(STATE.label_range(
+                    return self._send(_start_update_if_due(STATE.label_range(
                         body.get("id", ""), body.get("start", ""), body.get("end", ""),
                         body.get("reason", ""), body.get("view_start", ""),
-                        body.get("view_end", "")))
+                        body.get("view_end", ""))))
 
             if u.path == "/api/learn_rules":
                 return self._send(STATE.write_rules())
@@ -278,7 +299,7 @@ class Handler(BaseHTTPRequestHandler):
                 names = _station_names()
                 for a in out.get("answers", []):
                     a["station"] = names.get(a["sensor_id"], a["sensor_id"])
-                return self._send(out)
+                return self._send(_start_update_if_due(out))
 
             if u.path == "/api/label_adjustment":
                 with STATE.lock:
@@ -288,6 +309,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._send({"error": "unknown endpoint"}, 404)
         except Exception:
             return self._send({"error": traceback.format_exc(limit=3)}, 500)
+
+
+def _start_update_if_due(out: dict) -> dict:
+    """A finished batch updates the timeline in the background."""
+    if out.get("update_due") and STATE.status != "running":
+        STATE.status = "running"          # before the first poll can see "ready"
+        threading.Thread(target=STATE.update_timeline, daemon=True).start()
+        out["updating"] = True
+    return out
+
+
+def _named(update: dict | None) -> dict | None:
+    """The last update's summary, with station names for the interface."""
+    if not update:
+        return update
+    names = _station_names()
+    return {**update, "examples": [{**e, "station": names.get(e["sensor_id"], e["sensor_id"])}
+                                   for e in update["examples"]]}
 
 
 def overview() -> dict:
@@ -493,6 +532,7 @@ def memory_view() -> dict:
         "action": i.action, "confidence": i.confidence, "scope": i.scope,
         "author": i.author, "created": i.created, "n_supporting": i.n_supporting,
         "origin": i.origin or "person", "detector_params": i.detector_params,
+        "disabled": i.disabled,
     } for i in (kb.items if kb else [])]
 
     calib = []

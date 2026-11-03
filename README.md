@@ -57,8 +57,18 @@ Four numbered steps, in plain language for an analyst who is not a programmer:
 |---|---|
 | **1 · The data** | Which stations, what they measure, how complete the record is, and every station's whole record of one measurement with faulty hours in red: what the technician fixed (when there is an answer key) or what the checks flag |
 | **2 · Find problems** | The rules each check flags by and the confidence each flag starts with, before anyone answers; then runs the checks and reports what each found. Nothing is changed yet |
-| **3 · Review findings** | One reading at a time: a one-line reason it was flagged (full detail on request) and a chart to zoom from close-up to three weeks and read exact values. Answer for the reading, for its whole flagged stretch, or drag across the chart to mark just the faulty part. Batches of 10-100 questions |
+| **3 · Review findings** | Each finished batch updates the rest of the timeline by itself (below). One reading at a time: a one-line reason it was flagged (full detail on request) and a chart to zoom from close-up to three weeks and read exact values. Answer for the reading, for its whole flagged stretch, or drag across the chart to mark just the faulty part. Batches of 10-100 questions |
 | **4 · What it learned** | Every decision and who made it, how each check was retuned, and the rules |
+
+**Each batch updates the timeline.** When a batch of answers is finished, Claude
+writes rules from the answers and reasons (LLM version), and the checks re-run
+with everything learned. A summary says what changed: readings settled, flags
+that flipped from leaning error to leaning fine or back, flags no longer raised.
+It gives examples to spot-check (*That's wrong* counts as an answer) and lets
+you turn off any rule. The next questions avoid readings much like ones already
+answered. *By quarter* or *By month* asks about one period at a time, oldest
+first; an update still re-scores the whole loaded record, so open flags in
+earlier periods can change too.
 
 **Demo with the answer key.** On data that ships the technician's answer key
 (the Logan River splits), step 3 adds a demo panel: *Answer this batch from the
@@ -103,6 +113,26 @@ ranges are over four LLM development runs (three Opus 5.5, one Sonnet 5.5).
   false alarms, at the cost of recall (0.11 to 0.07). Rules and extra checks
   are station-specific.
 - `python src/experiment_checks.py --tag sonnet --full-system opus-v2 opus-v2-r2 opus-v2-r3 sonnet-v2`
+
+### Updating the timeline after each batch
+
+Scan at the front, then answer batches of 30 questions, simulated from the
+technician's record, on 2014-2017. The arms differ only in what a batch changes
+before the next is asked. Scored on hours nobody has answered; one deterministic
+run per arm, no LLM, test data untouched.
+
+| After each batch | Answers | False alarms left (from 11,510) | Recall (from 0.099) | Answers to 70% fewer false alarms | Repeat questions | 2018 precision / false alarms |
+|---|---|---|---|---|---|---|
+| Nothing: the front scan stands | 477 | 11,384 | 0.098 | never | 267 (56%) | 0.60 / 747 |
+| Re-score similar flags | 476 | 7,766 | 0.081 | never | 144 (30%) | 0.34 / 2,260 |
+| Re-scan with what was learned | 476 | 3,349 | 0.065 | 476 | 140 (29%) | 0.62 / 653 |
+| **+ ask later about repeats** (the app) | 452 | **1,263** | 0.066 | 179 | **48 (11%)** | **0.78 / 273** |
+| + one quarter at a time | 445 | 1,624 | 0.067 | 118 | 79 (18%) | 0.79 / 259 |
+
+A repeat is a question whose answer the closest earlier answer (same check and
+measurement, closely similar evidence) already gave. The gain costs recall, a
+third of the faults caught on this record, because learning only makes checks
+stricter. `python src/experiment_updates.py --tag nollm`
 
 ### Logan River: learning from a technician's record
 
@@ -216,7 +246,8 @@ src/
   tools/learned_checks.py          the menu of extra checks, and running them
   review/check_agent.py            Claude designs checks from missed faults; search baseline
   experiment_checks.py             design, validate on 2018, test once
-tests/                   39 tests: checks, learning guarantees, the end-to-end scan, app answers
+  experiment_updates.py            does updating after each batch spare repeat questions?
+tests/                   46 tests: checks, learning guarantees, the end-to-end scan, app answers
 ```
 
 Data, run outputs, memories and designed checks (`data_*`, `runs/`, `knowledge_*`,

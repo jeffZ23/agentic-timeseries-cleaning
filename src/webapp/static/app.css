@@ -250,3 +250,14 @@ svg.tl { display: block; width: 100%; height: auto; cursor: crosshair; }
 svg.tl-axis { display: block; width: 100%; height: auto; }
 .key-red { color: var(--critical); font-weight: 600; }
 td.nowrap { white-space: nowrap; }
+
+/* ---------- updating the timeline after each batch ---------- */
+.update-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+button.small-btn { padding: 3px 9px; font-size: 12px; white-space: nowrap; }
+.update-summary { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.update-summary h3 { margin-bottom: 10px; color: var(--text-primary); }
+.update-summary details { margin-top: 10px; font-size: 14px; }
+.update-summary summary { cursor: pointer; }
+.update-summary table { font-size: 13px; }
+.rule-list { padding-left: 18px; margin: 6px 0 0; }
+.rule-list li { margin-bottom: 6px; }

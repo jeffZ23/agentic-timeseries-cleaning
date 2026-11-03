@@ -534,7 +534,7 @@ class MemoryStore:
         for item in rules or []:
             params = getattr(item, "detector_params", None)
             scope = getattr(item, "scope", {}) or {}
-            if not params or not scope.get("detector"):
+            if not params or not scope.get("detector") or getattr(item, "disabled", False):
                 continue
             key = (scope["detector"], scope.get("sensor_id", "*"), scope.get("variable", "*"))
             if getattr(item, "origin", "") == "distilled":

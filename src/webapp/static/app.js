@@ -314,8 +314,17 @@ async function loadQueue() {
     tile('Settled by memory', a.memory || 0, 'earlier answers and rules')
   ].join('');
   renderBatch(st.batch_size || 30);
+  renderUpdate(st);
   renderDemo(st);
 
+  if (st.status === 'running') {
+    $('#review-cards').innerHTML =
+      `<div class="panel empty"><strong>${st.message || 'Updating the timeline'}…</strong>
+       <div class="small muted" style="margin-top:6px">Applying your answers to the rest of the timeline.</div></div>`;
+    clearTimeout(loadQueue._t);
+    loadQueue._t = setTimeout(() => { if (current === 'review') loadQueue(); }, 1500);
+    return;
+  }
   if (st.status !== 'ready') {
     $('#review-cards').innerHTML =
       `<div class="panel empty">Run the checks in step 2 first.</div>`;
@@ -342,6 +351,74 @@ function renderBatch(n) {
 }
 window.setBatch = async n => { await post('/api/settings', {batch_size: n}); loadQueue(); };
 
+/* ---------- updating the timeline after each batch ----------
+   A finished batch applies itself to the rest of the timeline. This says how
+   close the next update is, and what the last one changed, with examples to
+   spot-check and a way to turn off any rule that went too far. */
+function renderUpdate(st) {
+  const u = st.update || {}, n = u.answers_since || 0, size = st.batch_size || 30;
+  const busy = st.status !== 'ready';
+  const WALK = [['', 'Whole timeline'], ['Q', 'By quarter'], ['M', 'By month']];
+  $('#update-bar').innerHTML = st.status === 'idle' ? '' : `
+    <span class="small muted">${n} of ${size} answers until the timeline updates</span>
+    <button class="action small-btn" id="btn-update" ${busy || !n ? 'disabled' : ''}>Update now</button>
+    <div class="spacer"></div>
+    <span class="small muted">${u.walk && u.period ? `Reviewing ${u.period}` : 'Ask about'}</span>
+    <span class="seg-group">${WALK.map(([k, label]) =>
+      `<button class="seg ${k === (u.walk || '') ? 'on' : ''}" aria-pressed="${k === (u.walk || '')}"
+        onclick="setWalk('${k}')">${label}</button>`).join('')}</span>`;
+  const b = $('#btn-update');
+  if (b) b.onclick = async () => { await post('/api/update'); loadQueue(); };
+  $('#update-summary').innerHTML = u.last ? updateSummary(u.last, st) : '';
+}
+window.setWalk = async k => { await post('/api/settings', {walk: k}); loadQueue(); };
+
+function updateSummary(x, st) {
+  const num = n => (n || 0).toLocaleString();
+  const rule = (r, verb) => `<li>${r.statement}
+    <span class="muted">(${verb}${r.n_settled ? `; decided ${num(r.n_settled)} readings` : ''})</span>
+    <button class="action small-btn" onclick="ruleOff('${r.id}')">Turn off</button></li>`;
+  const rules = [...x.rules_written.map(r => rule(r, 'new')), ...x.rules_used.map(r => rule(r, 'existing'))];
+  const stricter = Object.entries(x.no_longer_flagged_by_check)
+    .map(([k, v]) => `${CHECK[k] || k}: ${num(v)}`).join(' · ');
+  return `<div class="update-summary">
+    <h3>${x.n_answers ? `Your last ${x.n_answers} answers updated the timeline` : 'The timeline was updated'}</h3>
+    <div class="tiles">
+      ${tile('Settled, no need to ask', num(x.settled_error + x.settled_fine), `${num(x.settled_error)} errors, ${num(x.settled_fine)} fine`)}
+      ${tile('Now lean fine', num(x.leans_fine), 'were leaning error')}
+      ${tile('Now lean error', num(x.leans_error), 'were leaning fine')}
+      ${tile('No longer flagged', num(x.no_longer_flagged), stricter || 'no check got stricter')}
+      ${tile('Re-scored, same lean', num(x.rescored))}
+    </div>
+    ${x.later || x.new_flags ? `<p class="small muted" style="margin-top:8px">${x.later ? `${num(x.later)} of these readings come later in the timeline than anything you answered. ` : ''}
+      ${x.new_flags ? `${num(x.new_flags)} new flags appeared.` : ''}</p>` : ''}
+    ${x.rules_error ? `<div class="notice warn">Rules were not written this time (${x.rules_error}); your answers are kept for the next batch.</div>` : ''}
+    ${rules.length ? `<details open><summary>Rules behind this update</summary><ul class="small rule-list">${rules.join('')}</ul>
+      ${x.rules_refused ? `<p class="small muted">${x.rules_refused} proposed rule(s) refused by the safety checks.</p>` : ''}</details>` : ''}
+    ${x.examples.length ? `<details><summary>Spot-check what changed for you</summary><div class="table-wrap"><table>
+      <thead><tr><th>Reading</th><th>Now</th><th>Because</th><th></th></tr></thead>
+      <tbody>${x.examples.map(e => `<tr id="spot-${e.id}">
+        <td>${niceVar(e.variable)} · ${e.station} · ${e.timestamp} · ${fmt(e.value, 2)} ${unit(e.variable)}</td>
+        <td class="nowrap">${e.outcome === 'error' ? `<span class="badge critical">${e.settled ? 'Error' : 'Leans error'}</span>` : `<span class="badge good">${e.settled ? 'Fine' : 'Leans fine'}</span>`}</td>
+        <td>${e.cause}</td>
+        <td><button class="action small-btn" onclick="spotWrong('${e.id}','${e.outcome}')">That's wrong</button></td></tr>`).join('')}
+      </tbody></table></div></details>` : ''}
+  </div>`;
+}
+window.ruleOff = async id => {
+  const r = await post('/api/rule_disabled', {id, disabled: true});
+  flash(r.ok ? 'Rule turned off. Updating the timeline without it.' : 'Not changed: ' + (r.error || 'unknown error'));
+  loadQueue();
+};
+window.spotWrong = async (id, outcome) => {
+  const r = await post('/api/label', {id, label: outcome === 'error' ? 'normal' : 'anomaly',
+    reason: 'Spot check: corrected what the system had decided.', scope: 'point'});
+  if (!r.ok) { flash('Not saved: ' + (r.error || 'unknown error')); return; }
+  $('#spot-' + id)?.remove();
+  flash('Corrected. It counts as an answer.');
+  if (r.updating) loadQueue();
+};
+
 /* ---------- demo: answers from the technician's record ----------
    A dataset that ships the technician's answer key can answer the questions
    itself -- the same simulated analyst the experiments use -- and every run
@@ -355,10 +432,9 @@ function renderDemo(st) {
   const busy = st.status !== 'ready';
   $('#demo-controls').innerHTML = d.autofill
     ? `<button class="action primary" id="btn-autofill" ${busy ? 'disabled' : ''}>Answer this batch from the record</button>
-       <button class="action" id="btn-rerun" ${busy ? 'disabled' : ''}>Run the checks again</button>
-       <span class="small muted">Answers re-score similar readings at once; a re-run applies the retuned checks${st.version?.llm ? ', and the rules Claude writes in step 4' : ''}.</span>`
+       <span class="small muted">Then the timeline updates by itself${st.version?.llm ? ', with Claude writing rules from the answers (about $0.05 per batch)' : ''}.</span>`
     : `<span class="small muted">Answering from the record is off on test data, so its answers never reach memory.</span>`;
-  if (d.autofill) { $('#btn-autofill').onclick = autofill; $('#btn-rerun').onclick = rerun; }
+  if (d.autofill) $('#btn-autofill').onclick = autofill;
   $('#demo-progress').innerHTML = progressTable(st.progress || []);
 }
 
@@ -399,14 +475,6 @@ async function autofill() {
   loadQueue();
 }
 
-async function rerun() {
-  $('#btn-rerun').disabled = true;
-  $('#btn-autofill').disabled = true;
-  $('#btn-rerun').textContent = 'Running…';
-  $('#demo-result').innerHTML = '';
-  await post('/api/run', {});
-  poll();
-}
 
 function severity(p) {
   const c = p.confidence ?? 0.5;
@@ -870,7 +938,7 @@ window.saveMark = async id => {
   if (!r.ok) { flash('Not saved: ' + (r.error || 'unknown error')); if (card) { card.style.opacity = ''; card.style.pointerEvents = ''; } return; }
   const parts = [`Saved: ${r.n_errors} reading${r.n_errors === 1 ? '' : 's'} as errors, ${r.n_fine} as fine.`];
   if (r.propagated) parts.push(`${r.propagated.toLocaleString()} similar readings elsewhere were re-scored.`);
-  flash(parts.join(' '));
+  flash(parts.join(' ') + (r.updating ? ' Batch done: updating the timeline.' : ''));
   delete MARKS[id];
   loadQueue();
 };
@@ -886,7 +954,7 @@ window.decide = async (id, label) => {
     ? `Saved for this reading and the ${r.applied_to_stretch} others in its stretch.`
     : 'Saved for this reading only.'];
   if (r.propagated) parts.push(`${r.propagated.toLocaleString()} similar readings elsewhere were re-scored.`);
-  flash(parts.join(' '));
+  flash(parts.join(' ') + (r.updating ? ' Batch done: updating the timeline.' : ''));
   loadQueue();
 };
 
@@ -1012,9 +1080,16 @@ async function loadMemory() {
           r.origin === 'distilled' ? 'written by Claude' : 'written by a person'}</span>
           <strong>${r.statement}</strong></div>
         <div class="small muted">Covers: ${scopeText(r.scope)} · Action: ${ACTION[r.action] || r.action} ·
-        ${r.confidence} confidence · upheld ${r.n_supporting}× · from answers by ${r.author || 'unknown'}</div></div>`).join('')
+        ${r.disabled ? '<strong>turned off</strong>' : `${r.confidence} confidence`} · upheld ${r.n_supporting}× · from answers by ${r.author || 'unknown'}
+        <button class="action small-btn" onclick="ruleToggle('${r.id}', ${!r.disabled})">${r.disabled ? 'Turn on' : 'Turn off'}</button></div></div>`).join('')
     : '<p class="muted small">No rules yet.</p>';
 }
+
+window.ruleToggle = async (id, off) => {
+  const r = await post('/api/rule_disabled', {id, disabled: off});
+  flash(r.ok ? `Rule turned ${off ? 'off' : 'on'}.${r.updating ? ' Updating the timeline.' : ''}` : 'Not changed: ' + (r.error || 'unknown error'));
+  loadMemory();
+};
 
 async function writeRules() {
   const btn = $('#btn-rules');

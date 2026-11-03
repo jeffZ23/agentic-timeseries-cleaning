@@ -61,6 +61,9 @@ class KnowledgeItem:
     # in either direction; a distilled one is held to the direction of its
     # evidence (see MemoryStore.build_policy).
     origin: str = ""
+    # Turned off by a person. Kept on file for the audit trail, but acts on
+    # nothing, and stays off if a later batch proposes the same rule again.
+    disabled: bool = False
 
     def matches(self, point) -> bool:
         """Does this item apply to one flagged reading (an `AnomalyPoint`)?
@@ -123,6 +126,8 @@ class KnowledgeItem:
             front["detector_params"] = self.detector_params
         if self.origin:
             front["origin"] = self.origin
+        if self.disabled:
+            front["disabled"] = True
         fm = yaml.safe_dump(front, sort_keys=False).strip()
         return f"---\n{fm}\n---\n\n{self.statement}\n\n{self.rationale}\n"
 
@@ -192,6 +197,7 @@ class KnowledgeBase:
                     reviewers=list(meta.get("reviewers") or ([meta["author"]] if meta.get("author") else [])),
                     detector_params=dict(meta.get("detector_params") or {}),
                     origin=meta.get("origin", ""),
+                    disabled=bool(meta.get("disabled", False)),
                 )
             )
         return self
@@ -215,6 +221,7 @@ class KnowledgeBase:
             existing = next((i for i in self.load().items if i.id == item.id), None)
             if existing:
                 item.n_supporting = existing.n_supporting + item.n_supporting
+                item.disabled = existing.disabled
                 if existing.statement and existing.statement != item.statement:
                     also = item.rationale.strip()
                     item.rationale = existing.rationale.rstrip()
@@ -253,6 +260,16 @@ class KnowledgeBase:
             return "medium"
         return "low"
 
+    def set_disabled(self, item_id: str, disabled: bool = True) -> bool:
+        """Turn one rule off (or back on), keeping it on file."""
+        item = next((i for i in self.items if i.id == item_id), None)
+        if item is None:
+            return False
+        item.disabled = disabled
+        sub = "rules" if item.kind == "rule" else "sensors"
+        (self.dir / sub / f"{item.id}.md").write_text(item.to_markdown())
+        return True
+
     # -- application ---------------------------------------------------------
 
     # How far a rule that has not yet earned `high` may move a reading's
@@ -269,7 +286,7 @@ class KnowledgeBase:
         """
         from review.points import classify  # local: points does not import knowledge
 
-        acting = [i for i in self.items if i.action in ("suppress", "confirm")]
+        acting = [i for i in self.items if i.action in ("suppress", "confirm") and not i.disabled]
         if not acting:
             return {"n_settled": 0, "n_shifted": 0}
         # Most specific first, then best supported, so the outcome for any

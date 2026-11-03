@@ -22,11 +22,12 @@ from review.memory import MemoryStore
 from review.points import (
     AnomalyPoint,
     SeriesAdjustment,
+    example_points,
     propagate_labels,
     select_active_batch,
     summarize_points,
 )
-from review.scoring import score
+from review.scoring import DECIDE_AT, score
 from review.technician import TechnicianReviewer
 from tools.session import ORIGINAL_VALUE, CleaningSession
 
@@ -91,6 +92,21 @@ class AppState:
     unanswerable: set = field(default_factory=set)
     progress: list = field(default_factory=list)
 
+    # After each labeled batch the timeline updates itself: rules from the
+    # answers and reasons, then a re-scan with what was learned.
+    answers_since_update: int = 0
+    last_update: dict | None = None
+    # The flags as the last pass left them: what an update is compared with, since
+    # answers re-score similar readings before the update itself runs.
+    baseline: dict = field(default_factory=dict)
+    # Ask later about readings much like ones already answered.
+    avoid_repeats: bool = True
+    # Walk forward: questions come from one period at a time, oldest first,
+    # moving on after each batch. "" = the whole timeline, "M" or "Q" = by
+    # month or quarter.
+    walk: str = ""
+    period: str | None = None
+
     # -- lifecycle -----------------------------------------------------------
 
     def open_memory(self) -> None:
@@ -99,7 +115,7 @@ class AppState:
             self.memory = MemoryStore(self.knowledge_dir / "memory.sqlite")
         self.knowledge = KnowledgeBase(self.knowledge_dir).load()
 
-    def run_pipeline(self) -> None:
+    def run_pipeline(self, event: str = "Ran the checks", on_done=None, advance: bool = False) -> None:
         """Run detection end to end, recording progress for the interface.
 
         Detection only. Nothing is repaired until an analyst has ruled on the
@@ -134,9 +150,14 @@ class AppState:
             self.points = result["points"]
             self.adjustments = result["adjustments"]
 
-            self.queue = [p for p in select_active_batch(self.points, budget=self.batch_size)
-                          if p.id not in self.unanswerable]
-            self._checkpoint("Ran the checks")
+            self.period = self._next_period(after=self.period if advance else None,
+                                            current=self.period)
+            self.queue = self._next_questions()
+            self._checkpoint(event)
+            self.answers_since_update = 0
+            if on_done:
+                on_done()
+            self.baseline = self._snapshot()
             self.status = "ready"
             self.message = "Ready for review"
         except Exception as exc:  # surfaced in the interface, not swallowed
@@ -199,6 +220,7 @@ class AppState:
                 self.unanswerable.add(p.id)
                 skipped += 1
                 continue
+            self.answers_since_update += 1
             p.label, p.label_reason = verdict
             p.labeled_by, p.labeled_at, p.label_source = RECORD, now, "human"
             if self.memory is not None:
@@ -208,7 +230,7 @@ class AppState:
                             "label": p.label, "reason": p.label_reason})
         self.queue = [p for p in self.queue if p.id not in self.unanswerable]
         after = self._after_answer()
-        self._checkpoint(f"Answered {len(answers)} from the record")
+        after["update_due"] = self.answers_since_update > 0   # the whole batch is in
         return {"ok": True, "answered": len(answers), "skipped": skipped,
                 "n_errors": sum(a["label"] == "anomaly" for a in answers),
                 "answers": answers, **after}
@@ -235,8 +257,160 @@ class AppState:
             return {"ok": False, "error": "batch size must be a number"}
         self.batch_size = max(5, min(200, n))
         if self.points:
-            self.queue = select_active_batch(self.points, budget=self.batch_size)
+            self.queue = self._next_questions()
         return {"ok": True, "batch_size": self.batch_size, "n_queue": len(self.queue)}
+
+    def set_walk(self, walk: str) -> dict:
+        """Review the whole timeline at once, or walk forward period by period."""
+        if walk not in ("", "M", "Q"):
+            return {"ok": False, "error": "walk must be '', 'M' or 'Q'"}
+        self.walk = walk
+        self.period = self._next_period()
+        if self.points:
+            self.queue = self._next_questions()
+        return {"ok": True, "walk": self.walk, "period": self.period, "n_queue": len(self.queue)}
+
+    # -- which questions come next -------------------------------------------
+
+    def _period_of(self, p: AnomalyPoint) -> str:
+        if self.walk == "M":
+            return p.timestamp[:7]
+        return f"{p.timestamp[:4]}Q{(int(p.timestamp[5:7]) - 1) // 3 + 1}"
+
+    def _next_period(self, after: str | None = None, current: str | None = None) -> str | None:
+        """The oldest period with open flags: after `after` when a batch has just
+        finished there, otherwise from `current` on."""
+        if not self.walk:
+            return None
+        periods = sorted({self._period_of(p) for p in self.points
+                          if not p.is_labeled and p.verdict == "dubious"})
+        if after is not None:
+            return next((q for q in periods if q > after), None)
+        return next((q for q in periods if current is None or q >= current), None)
+
+    def _next_questions(self) -> list[AnomalyPoint]:
+        pool = self.points
+        if self.walk:
+            pool = [p for p in pool if self._period_of(p) == self.period]
+        answered = None
+        if self.avoid_repeats:
+            answered = (example_points(self.memory.labeled_examples())
+                        if self.memory is not None else [])
+        return [p for p in select_active_batch(pool, budget=self.batch_size, answered=answered)
+                if p.id not in self.unanswerable]
+
+    # -- updating the timeline after a batch ------------------------------------
+
+    def update_timeline(self) -> None:
+        """Apply a finished batch to the rest of the timeline, and say what changed.
+
+        Rules from the answers and reasons (with a model), then a re-scan with
+        the retuned checks, recalled answers and similar-answer votes. Runs in
+        the background; answers are refused until it finishes.
+        """
+        self.status = "running"
+        n = self.answers_since_update
+        before = self.baseline or self._snapshot()
+        answered = {p.id: p.timestamp for p in self.points if p.label_source in ("human", "stretch")
+                    and before.get(p.id, (None,))[0] is None}
+        rules: dict = {}
+        if self.provider is not None and self.answers_for_rules():
+            self.message = "Claude is writing rules from your answers"
+            try:
+                rules = self.write_rules()
+            except Exception as exc:     # the answers stay queued for the next batch
+                rules = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        self.message = "Updating the timeline"
+        self.run_pipeline(event=f"Updated after {n} answers" if n else "Updated", advance=n > 0,
+                          on_done=lambda: setattr(self, "last_update",
+                                                  self._what_changed(before, n, rules, answered)))
+
+    def _snapshot(self) -> dict:
+        return {p.id: (p.label, p.verdict, p.confidence, p.detector, p.timestamp, p.label_source)
+                for p in self.points}
+
+    def _what_changed(self, before: dict, n: int, rules: dict, answered: dict | None = None) -> dict:
+        """Compare the flags before and after an update, for the summary.
+
+        The readings just answered are not changes the update made for anyone,
+        so `answered` (id to timestamp) leaves them out.
+        """
+        answered = answered or {}
+        def outcome(label, verdict):
+            if label == "anomaly" or (label is None and verdict == "definite"):
+                return "error"
+            if label == "normal" or (label is None and verdict == "likely_false"):
+                return "fine"
+            return None
+
+        times = [b[4] for b in before.values() if b[5] == "human"] + list(answered.values())
+        latest = max(times) if times else ""
+        statements = {i.id: i.statement for i in self.knowledge.items} if self.knowledge else {}
+        now = {p.id: p for p in self.points}
+        errors, fine, to_error, to_fine, rescored, by_rule = [], [], [], [], 0, {}
+        for pid, p in now.items():
+            old = before.get(pid)
+            if old is None or pid in answered or outcome(old[0], old[1]) is not None:
+                continue
+            result = outcome(p.label, p.verdict)
+            rule = p.labeled_by.removeprefix("knowledge:") if p.label_source == "rule" else p.evidence.get("rule")
+            if result is not None:
+                (errors if result == "error" else fine).append(p)
+                if rule:
+                    by_rule[rule] = by_rule.get(rule, 0) + 1
+            elif ((p.confidence or 0) >= DECIDE_AT) != ((old[2] or 0) >= DECIDE_AT):
+                # Still open, but the product now treats it the other way.
+                (to_error if (p.confidence or 0) >= DECIDE_AT else to_fine).append(p)
+                if rule:
+                    by_rule[rule] = by_rule.get(rule, 0) + 1
+            elif abs((p.confidence or 0) - (old[2] or 0)) >= 0.05:
+                rescored += 1
+        gone = [b for pid, b in before.items()
+                if pid not in now and pid not in answered and outcome(b[0], b[1]) is None]
+        by_check: dict[str, int] = {}
+        for b in gone:
+            by_check[b[3]] = by_check.get(b[3], 0) + 1
+
+        def example(p) -> dict:
+            rule = p.labeled_by.removeprefix("knowledge:") if p.label_source == "rule" else p.evidence.get("rule")
+            return {"id": p.id, "timestamp": p.timestamp[:16], "sensor_id": p.sensor_id,
+                    "variable": p.variable, "detector": p.detector, "value": p.value,
+                    "outcome": "error" if p.id in error_ids else "fine",
+                    "settled": p.id in settled_ids,
+                    "cause": f"Rule: {statements.get(rule, rule)}" if rule else "Similar past answers"}
+
+        def spread(items, k=4):
+            items = sorted(items, key=lambda p: p.timestamp)
+            step = max(1, len(items) // k)
+            return items[::step][:k]
+
+        moved = errors + fine + to_error + to_fine
+        error_ids = {p.id for p in errors + to_error}
+        settled_ids = {p.id for p in errors + fine}
+        written = [r for r in (rules.get("rules") or [])] if rules.get("ok") else []
+        return {
+            "n_answers": n,
+            "settled_error": len(errors), "settled_fine": len(fine),
+            "leans_error": len(to_error), "leans_fine": len(to_fine),
+            "no_longer_flagged": len(gone), "no_longer_flagged_by_check": by_check,
+            "new_flags": sum(1 for pid in now if pid not in before),
+            "rescored": rescored,
+            "later": sum(1 for p in moved if p.timestamp > latest) + sum(1 for b in gone if b[4] > latest),
+            "examples": [example(p) for p in spread(errors) + spread(fine) + spread(to_error) + spread(to_fine)],
+            "rules_written": [{"id": r["id"], "statement": r["statement"], "action": r["action"],
+                               "n_settled": by_rule.get(r["id"], 0)} for r in written],
+            "rules_used": [{"id": k, "statement": statements.get(k, k), "n_settled": v}
+                           for k, v in sorted(by_rule.items(), key=lambda kv: -kv[1])
+                           if k not in {r["id"] for r in written}][:5],
+            "rules_error": rules.get("error") if not rules.get("ok") and rules else None,
+            "rules_refused": len(rules.get("rejected") or []),
+        }
+
+    def set_rule_disabled(self, rule_id: str, disabled: bool = True) -> dict:
+        self.open_memory()
+        if not self.knowledge.set_disabled(rule_id, disabled):
+            return {"ok": False, "error": "unknown rule"}
+        return {"ok": True, "update_due": bool(self.points)}
 
     # -- versions ---------------------------------------------------------------
 
@@ -334,6 +508,7 @@ class AppState:
             return {"ok": False, "error": "unknown point"}
 
         now = _dt.datetime.now().isoformat(timespec="seconds")
+        self.answers_since_update += 1
         target.label = label
         target.label_reason = reason
         target.labeled_by = self.reviewer
@@ -410,6 +585,7 @@ class AppState:
             p.labeled_by = self.reviewer
             p.labeled_at = now
             p.label_source = "human" if is_direct else "stretch"
+            self.answers_since_update += 1 if is_direct else 0
             if self.memory is not None:
                 self.memory.record_point(p, self.session_id,
                                          source="human" if is_direct else "stretch")
@@ -427,14 +603,17 @@ class AppState:
         )
         self.queue = [p for p in self.queue if not p.is_labeled]
         if len(self.queue) < max(3, self.batch_size // 4):
-            seen = {p.id for p in self.queue} | self.unanswerable
-            for p in select_active_batch(self.points, budget=self.batch_size):
+            seen = {p.id for p in self.queue}
+            for p in self._next_questions():
                 if p.id not in seen:
                     self.queue.append(p)
         return {
             "propagated": prop.get("n_updated", 0),
             "labeled": sum(1 for p in self.points if p.is_human_labeled),
             "remaining": len(self.queue),
+            # A batch is done: enough answers, or nothing left to ask here.
+            "update_due": self.answers_since_update >= self.batch_size
+                          or (self.answers_since_update > 0 and not self.queue),
         }
 
     def label_adjustment(self, adj_id: str, label: str, reason: str) -> dict:

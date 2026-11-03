@@ -498,6 +498,7 @@ def select_active_batch(
     budget: int = 30,
     per_series_cap: int = 4,
     diversity_hours: int = 6,
+    answered: list[AnomalyPoint] | None = None,
 ) -> list[AnomalyPoint]:
     """Choose the points whose labels would teach the system the most.
 
@@ -514,6 +515,12 @@ def select_active_batch(
 
     Points already settled -- by the ledger, by a rule, or by being obvious --
     are excluded before ranking.
+
+    With `answered` (past answers, possibly none), a fourth factor applies:
+
+      novelty         a point much like one already answered, or already in this
+                      batch, is asked later, so experts are not asked the same
+                      question twice
     """
     open_points = [p for p in points if not p.is_labeled and p.verdict == "dubious"]
     if not open_points:
@@ -538,6 +545,9 @@ def select_active_batch(
     per_series: dict[tuple[str, str], int] = {}
     claimed: dict[tuple[str, str], list[pd.Timestamp]] = {}
 
+    if answered is not None:
+        return _select_novel(open_points, score, answered, budget, per_series_cap, diversity_hours)
+
     for idx in np.argsort(-score):
         if len(chosen) >= budget:
             break
@@ -553,6 +563,54 @@ def select_active_batch(
         per_series[key] = per_series.get(key, 0) + 1
         near.append(ts)
 
+    return chosen
+
+
+def _select_novel(open_points, score, answered, budget, per_series_cap, diversity_hours):
+    """Greedy selection that discounts points like those answered or already chosen."""
+    FLOOR = 0.1                 # a repeat is asked late, not never
+    groups: dict[tuple[str, str], list[int]] = {}
+    for i, p in enumerate(open_points):
+        groups.setdefault((p.detector, p.variable), []).append(i)
+    past: dict[tuple[str, str], list[AnomalyPoint]] = {}
+    for q in answered:
+        past.setdefault((q.detector, q.variable), []).append(q)
+
+    # Similarity is measured as in propagation: the same kernel, in units
+    # standardised over the group.
+    feats, novelty = {}, np.ones(len(open_points))
+    for key, idx in groups.items():
+        old = past.get(key, [])
+        f = feature_matrix([open_points[i] for i in idx] + old)
+        feats[key] = f[: len(idx)]
+        if old:
+            d = np.linalg.norm(f[: len(idx), None, :] - f[len(idx) :][None, :, :], axis=2)
+            novelty[idx] = 1.0 - np.exp(-0.5 * d.min(axis=1) ** 2)
+
+    chosen: list[AnomalyPoint] = []
+    per_series: dict[tuple[str, str], int] = {}
+    claimed: dict[tuple[str, str], list[pd.Timestamp]] = {}
+    alive = np.ones(len(open_points), dtype=bool)
+    while len(chosen) < budget and alive.any():
+        ranked = score * (FLOOR + (1 - FLOOR) * novelty)
+        ranked[~alive] = -1.0
+        i = int(np.argmax(ranked))
+        alive[i] = False
+        p = open_points[i]
+        key = (p.sensor_id, p.variable)
+        if per_series.get(key, 0) >= per_series_cap:
+            continue
+        ts = pd.Timestamp(p.timestamp)
+        near = claimed.setdefault(key, [])
+        if any(abs((ts - t).total_seconds()) < diversity_hours * 3600 for t in near):
+            continue
+        chosen.append(p)
+        per_series[key] = per_series.get(key, 0) + 1
+        near.append(ts)
+        group = (p.detector, p.variable)
+        idx = groups[group]
+        d = np.linalg.norm(feats[group] - feats[group][idx.index(i)], axis=1)
+        novelty[idx] = np.minimum(novelty[idx], 1.0 - np.exp(-0.5 * d**2))
     return chosen
 
 
