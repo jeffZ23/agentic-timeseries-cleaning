@@ -10,15 +10,16 @@ what each batch changes before the next one is asked:
                 similar answers), as the app does after each batch
   update_novel  and ask later about readings much like ones already answered
   walk_novel    the same, asking about one quarter at a time, oldest first
+  rules_novel   update_novel, with a model writing rules from the answers and
+                their reasons after each batch (uses the API)
 
 Scored after each batch on the hours nobody has answered, so answers cannot
 flatter the score. With what was learned, each arm is then scored on 2018,
 which it never saw. The test data plays no part.
 
-No model is called here, so no arm writes rules.
-
 Usage:
     python src/experiment_updates.py --tag nollm
+    python src/experiment_updates.py --tag sonnet --arms rules_novel
 """
 
 from __future__ import annotations
@@ -38,13 +39,15 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from experiment_lro import empty_memory, evaluate, load_split  # noqa: E402
+from review.distill import distill_points  # noqa: E402
 from review.loop import scan  # noqa: E402
 from review.points import example_points, feature_matrix, propagate_labels, select_active_batch  # noqa: E402
 from review.scoring import score  # noqa: E402
 from review.technician import TechnicianReviewer  # noqa: E402
 from tools.session import CleaningSession  # noqa: E402
 
-ARMS = ("front_only", "rescore", "update", "update_novel", "walk_novel")
+ARMS = ("front_only", "rescore", "update", "update_novel", "walk_novel")     # the default: no model
+PRICES = {"claude-sonnet-5-5": (2.0, 10.0), "claude-opus-5-5": (4.0, 20.0)}
 KERNEL_SAME = 0.6      # kernel weight at which two flags count as the same question
 
 
@@ -73,11 +76,11 @@ def unanswered_truth(truth: pd.DataFrame, answered: set) -> pd.DataFrame:
     return truth[merged["_a"].isna().to_numpy()]
 
 
-def run_arm(arm: str, readings, truth, val, batches: int, budget: int) -> dict:
+def run_arm(arm: str, readings, truth, val, batches: int, budget: int, provider=None) -> dict:
     memory, knowledge, tmp = empty_memory()
     analyst = TechnicianReviewer(truth)
-    rescan = arm in ("update", "update_novel", "walk_novel")
-    novel = arm in ("update_novel", "walk_novel")
+    rescan = arm in ("update", "update_novel", "walk_novel", "rules_novel")
+    novel = arm in ("update_novel", "walk_novel", "rules_novel")
     walk = arm == "walk_novel"
 
     def fresh_scan():
@@ -112,6 +115,7 @@ def run_arm(arm: str, readings, truth, val, batches: int, budget: int) -> dict:
             break
         now = _dt.datetime.now().isoformat(timespec="seconds")
         session_id, n_repeat, n_err, asked = f"{arm}-{b}", 0, 0, len(batch)
+        labeled = []
         for p in batch:
             answer = analyst.answer(p)
             if answer is None:
@@ -123,9 +127,16 @@ def run_arm(arm: str, readings, truth, val, batches: int, budget: int) -> dict:
             memory.record_point(p, session_id, source="oracle")
             answered.add((p.timestamp, p.sensor_id, p.variable))
             past.append(p)
+            labeled.append(p)
             total += 1
             n_err += answer[0] == "anomaly"
         repeats += n_repeat
+        if provider is not None and labeled:
+            history = memory.history_digest(labeled, exclude_session=session_id)
+            distilled = distill_points(labeled, provider, knowledge, session_id, history=history)
+            knowledge.load()
+            print(f"  {arm:<13} batch {b:2d} rules kept {distilled['n_items']} refused {len(distilled['rejected'])} "
+                  f"total {len(knowledge.items)}", flush=True)
         if rescan:
             points = fresh_scan()
         elif arm == "rescore":
@@ -134,8 +145,9 @@ def run_arm(arm: str, readings, truth, val, batches: int, budget: int) -> dict:
 
     val_r, val_t = val
     held = evaluate(val_r, val_t, memory, knowledge, 1.0)
+    n_rules = len(knowledge.items)
     shutil.rmtree(tmp)
-    return {"rounds": rows, "repeats": repeats, "answers": total,
+    return {"rounds": rows, "repeats": repeats, "answers": total, "n_rules": n_rules,
             "validation": {k: held[k] for k in ("precision", "recall", "f1", "fp", "needs_review")}}
 
 
@@ -147,6 +159,7 @@ def main() -> None:
     parser.add_argument("--batches", type=int, default=16)
     parser.add_argument("--budget", type=int, default=30)
     parser.add_argument("--arms", nargs="+", default=list(ARMS))
+    parser.add_argument("--model", default="claude-sonnet-5-5")
     args = parser.parse_args()
 
     data, work = Path(args.data), Path(args.runs) / args.tag
@@ -154,10 +167,22 @@ def main() -> None:
     readings, truth = load_split(data, "learn")
     val = load_split(data, "validation")
     out = {"config": vars(args), "arms": {}}
+    provider = None
+    if "rules_novel" in args.arms:
+        from llm.registry import make_provider
+        provider = make_provider("anthropic", args.model, max_tokens=4000)
     for arm in args.arms:
         print(arm, flush=True)
-        out["arms"][arm] = run_arm(arm, readings, truth, val, args.batches, args.budget)
+        out["arms"][arm] = run_arm(arm, readings, truth, val, args.batches, args.budget,
+                                   provider if arm == "rules_novel" else None)
         (work / "results.json").write_text(json.dumps(out, indent=1, default=str))
+    if provider is not None:
+        usage = dict(getattr(provider, "usage_totals", {}))
+        p_in, p_out = PRICES.get(args.model, (float("nan"), float("nan")))
+        usage["cost_usd"] = round(usage.get("input_tokens", 0) / 1e6 * p_in + usage.get("output_tokens", 0) / 1e6 * p_out, 2)
+        out["llm_usage"] = usage
+        (work / "results.json").write_text(json.dumps(out, indent=1, default=str))
+        print(f"\nLLM usage: {usage}")
 
     print("\narm            answers repeats  FP start -> end   open start -> end   2018 P     R    FP")
     for arm, r in out["arms"].items():

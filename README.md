@@ -128,11 +128,16 @@ run per arm, no LLM, test data untouched.
 | Re-scan with what was learned | 476 | 3,349 | 0.065 | 416 | 140 (29%) | 0.62 / 653 |
 | **+ ask later about repeats** (the app) | 452 | **1,263** | 0.066 | 179 | **48 (11%)** | **0.78 / 273** |
 | + one quarter at a time | 445 | 1,624 | 0.067 | 118 | 79 (18%) | 0.79 / 259 |
+| + Claude's rules from the answers and reasons | 473 | **685** | 0.066 | 180 | 65 (14%) | 0.79 / 241 |
 
 A repeat is a question whose answer the closest earlier answer (same check and
 measurement, closely similar evidence) already gave. The gain costs recall, a
 third of the faults caught on this record, because learning only makes checks
-stricter. `python src/experiment_updates.py --tag nollm`
+stricter. Claude's rules cut false alarms on this record by a further 46% (the
+"+ ask later" row against the rules row) at no further loss of recall, for 16 calls
+and $0.93; they do not reach the 70% mark sooner. The reasons here are the
+technician record's short, templated ones, not an expert's free text.
+`python src/experiment_updates.py --tag nollm`, then `--tag sonnet --arms rules_novel`
 
 ### Logan River: learning from a technician's record
 
