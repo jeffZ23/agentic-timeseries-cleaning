@@ -14,6 +14,7 @@ from webapp.state import STATE
 
 # Sonnet matched Opus on the Logan River test at half the cost.
 MODELS = {"off": None, "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5"}
+RULE_TIMEOUT_SECONDS = 120
 
 
 def main() -> None:
@@ -44,7 +45,10 @@ def main() -> None:
     STATE.llm_model = MODELS[args.llm]
     if STATE.llm_model:
         from llm.registry import make_provider
-        STATE.provider = make_provider("anthropic", STATE.llm_model, max_tokens=4000)
+        # A stalled call must not hold the analyst up: the update carries on
+        # without rules, and the answers wait for the next batch.
+        STATE.provider = make_provider("anthropic", STATE.llm_model, max_tokens=4000,
+                                       extra={"timeout": RULE_TIMEOUT_SECONDS, "max_retries": 0})
     serve(args.host, args.port)
 
 

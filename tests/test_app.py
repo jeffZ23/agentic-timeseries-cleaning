@@ -265,3 +265,11 @@ def test_a_failed_rule_write_still_updates_and_keeps_the_answers_for_next_time(t
     assert st.status == "ready"
     assert "no credit" in st.last_update["rules_error"]
     assert len(st.answers_for_rules()) == 2
+
+
+def test_a_stalled_model_call_is_bounded():
+    from llm.anthropic_provider import AnthropicProvider
+
+    p = AnthropicProvider("m", api_key="not-a-key", extra={"timeout": 120, "max_retries": 0, "temperature": 0})
+    assert p.client.timeout == 120 and p.client.max_retries == 0
+    assert p.extra == {"temperature": 0}, "request options still reach each call"
