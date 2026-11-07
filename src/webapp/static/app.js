@@ -15,6 +15,9 @@ const fmt = (n, d = 1) =>
   : Math.abs(n) >= 1000 ? n.toLocaleString(undefined, {maximumFractionDigits: 0})
   : Number(n).toFixed(d).replace(/\.0+$/, '');
 const pct = n => n === null || n === undefined ? '—' : (n * 100).toFixed(1) + '%';
+// For anything read from an uploaded file.
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
+  ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 
 const UNITS = {
   discharge: 'ft³/s', gage_height: 'ft', water_temp: '°C', turbidity: 'FNU',
@@ -41,7 +44,7 @@ const unit = v => UNITS[v] || '';
 /* Units and the running version come from the server, so the same page works
    for every river and both versions. */
 function applyStatus(s) {
-  if (s.units) Object.assign(UNITS, s.units);
+  if (s.units) { Object.keys(UNITS).forEach(k => delete UNITS[k]); Object.assign(UNITS, s.units); }
   const v = s.version;
   if (v) {
     const chip = $('#version-chip');
@@ -88,6 +91,7 @@ async function loadOverview() {
     tile('Missing readings', pct(totalMissing), 'gaps in the record')
   ].join('');
   loadTimeline();
+  loadSplit();
 
   $('#ov-gauges tbody').innerHTML = d.gauges.map(g => `
     <tr><td><strong>${g.name}</strong><div class="small muted">${g.sensor_id}</div></td>
@@ -100,6 +104,120 @@ async function loadOverview() {
     <td class="num">${v.n.toLocaleString()}</td><td class="num">${pct(v.missing)}</td>
     <td class="num">${fmt(v.min, 2)}</td><td class="num">${fmt(v.max, 2)}</td></tr>`).join('');
 }
+/* ---------- training and validation ----------
+   Chronological: the holdout comes after what is learned from, as new data will.
+   Questions only come from training; the holdout is untouched until validation. */
+const day = t => t ? t.slice(0, 10) : '';
+
+function splitBar(start, cut, end) {
+  const a = new Date(start), b = new Date(end), c = new Date(cut);
+  const share = cut && b > a ? Math.max(5, Math.min(95, (c - a) / (b - a) * 100)) : 100;
+  return `<div class="split-bar" role="img" aria-label="Training from ${day(start)}${cut ? `, validation from ${day(cut)}` : ''}">
+    <div class="split-train" style="width:${share}%">Training: you label this</div>
+    ${cut ? `<div class="split-val" style="width:${100 - share}%">Validation: held out</div>` : ''}
+  </div><div class="split-dates small muted"><span>${day(start)}</span>${cut ? `<span>${day(cut)}</span>` : ''}<span>${day(end)}</span></div>`;
+}
+
+const noteList = (reasons, warnings) =>
+  (reasons || []).map(r => `<p class="small muted">${esc(r)}</p>`).join('') +
+  (warnings || []).map(w => `<div class="notice warn">${esc(w)}</div>`).join('');
+
+async function loadSplit() {
+  const [s, o] = await Promise.all([api('/api/split'), api('/api/overview')]);
+  const v = s.validation;
+  const end = o.period?.[1];
+  const from = s.train_start || o.period?.[0];
+  $('#split').innerHTML = (v && !v.separate ? splitBar(from, v.start, end) : splitBar(from, null, s.train_end || end)) +
+    (v?.separate ? `<p class="small muted">Validation data: <code>${esc(v.source)}</code>, kept in its own folder.</p>` : '') +
+    noteList(s.reasons, s.warnings) +
+    `<div class="row split-form">
+      <label class="small">Training from <input type="date" id="split-start" value="${day(from)}"></label>
+      <label class="small">up to <input type="date" id="split-end" value="${day(s.train_end)}"></label>
+      <button class="action small-btn" id="split-apply">Apply</button>
+      <span class="small muted">${v?.separate ? '' : 'Whatever follows training is held out. Leave “up to” empty to hold out nothing. '}Changing this restarts the quarters; answers stay in memory.</span>
+    </div>`;
+  $('#split-apply').onclick = async () => {
+    const r = await post('/api/split', {train_start: $('#split-start').value || null, train_end: $('#split-end').value || null});
+    if (!r.ok) { flash('Not changed: ' + (r.error || 'unknown error')); return; }
+    location.reload();
+  };
+}
+
+/* ---------- uploading a new dataset ---------- */
+const UP = {};
+
+$('#upload-btn').onclick = () => $('#upload-file').click();
+$('#upload-file').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  $('#upload-flow').innerHTML = `<div class="upload-box muted small">Reading ${esc(file.name)}…</div>`;
+  const d = await api('/api/upload?name=' + encodeURIComponent(file.name),
+                      {method: 'POST', headers: {'Content-Type': 'text/csv'}, body: file});
+  e.target.value = '';
+  if (!d.columns?.length) {
+    $('#upload-flow').innerHTML = `<div class="notice err">${esc(d.error || 'This file could not be read.')}</div>`;
+    return;
+  }
+  Object.assign(UP, {id: d.id, name: d.name});
+  renderUpload(d);
+};
+
+function renderUpload(d) {
+  UP.mapping = d.mapping;
+  const m = d.mapping, s = d.split;
+  const pick = (role, label, optional) => `<label class="small">${label}
+    <select data-role="${role}"><option value="">${optional}</option>
+    ${d.columns.map(c => `<option value="${esc(c)}" ${c === m[role] ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>`;
+  const wide = !m.value;
+  const box = `<div class="upload-box">
+    <h3>${esc(UP.name)}: how it reads</h3>
+    <div class="row upload-map">
+      ${pick('timestamp', 'Date and time', 'Choose…')}
+      ${pick('site', 'Station', 'One station')}
+      ${pick('value', 'Reading', 'Each numeric column')}
+      ${wide ? '' : pick('variable', 'Measurement', 'One measurement')}
+      ${wide ? `<label class="small">Those columns are
+        <select data-role="columns_are">
+          <option value="measurements" ${m.columns_are !== 'stations' ? 'selected' : ''}>Measurements</option>
+          <option value="stations" ${m.columns_are === 'stations' ? 'selected' : ''}>Stations</option>
+        </select></label>` : ''}
+      ${pick('label', 'Answer key', 'None')}
+    </div>
+    <div class="table-wrap"><table class="upload-preview"><thead><tr>${d.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+      <tbody>${(d.preview || []).map(r => `<tr>${r.map(x => `<td>${esc(x)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+    ${d.error ? `<div class="notice err">${esc(d.error)}</div>` : ''}
+    ${s ? `<p class="small">${(d.n_readings || 0).toLocaleString()} readings from ${d.period[0]} to ${d.period[1]}:
+        ${d.n_stations} station${d.n_stations === 1 ? '' : 's'} (${d.stations.map(esc).join(', ')}${d.n_stations > 20 ? ', …' : ''}),
+        ${d.n_measurements} measurement${d.n_measurements === 1 ? '' : 's'} (${d.measurements.map(esc).join(', ')}${d.n_measurements > 20 ? ', …' : ''}).
+        ${d.has_labels ? 'The answer key lets this dataset be scored.' : 'No answer key, so validation can compare flags but cannot score them.'}</p>
+      ${noteList(d.notes)}
+      ${d.n_stations === 1 ? '<div class="notice warn">With one station, no reading can be compared against its neighbours, so jumps and stuck readings rest on its own history.</div>' : ''}
+      <h3>Proposed split</h3>
+      ${s.train_start ? splitBar(s.train_start, s.val_start, d.period[1]) : ''}
+      ${noteList(s.reasons, s.warnings)}
+      <div class="row split-form">
+        <label class="small">Training up to <input type="date" id="up-end" value="${day(s.train_end)}"></label>
+        <button class="action primary" id="up-use" ${d.ok ? '' : 'disabled'}>Use this data</button>
+        <span class="small muted">Starts with an empty memory: rules and checks from other rivers do not carry over.
+        There are no physical limits for these measurements, only common logger error codes.
+        ${$('#version-chip').classList.contains('llm') ? 'Rule-writing is on, so answered readings and reasons are sent to Claude.' : 'Rule-writing is off, so nothing leaves this machine.'}</span>
+      </div>` : ''}
+  </div>`;
+  $('#upload-flow').innerHTML = box;
+  $$('#upload-flow select').forEach(sel => sel.onchange = async () => {
+    const mapping = {...UP.mapping, [sel.dataset.role]: sel.value || null};
+    renderUpload(await post('/api/dataset/inspect', {id: UP.id, mapping}));
+  });
+  const use = $('#up-use');
+  if (use) use.onclick = async () => {
+    use.disabled = true;
+    use.textContent = 'Preparing…';
+    const r = await post('/api/dataset/use', {id: UP.id, mapping: UP.mapping, train_end: $('#up-end').value || null});
+    if (!r.ok) { flash('Not used: ' + (r.error || 'unknown error')); use.disabled = false; use.textContent = 'Use this data'; return; }
+    location.reload();
+  };
+}
+
 /* ---------- the whole record, faulty hours in red ----------
    Every station's full record of one measurement, binned to about one column
    per pixel (each column keeps its lowest and highest reading, so a one-hour
@@ -125,7 +243,8 @@ async function loadTimeline() {
     `<span class="key-red">Red</span>: ${marked.toLocaleString()} hours ` +
     (d.marks === 'record' ? 'the technician marked as faulty in their record'
                           : 'the checks flagged in the latest run (how: step 2)') +
-    ` — ${pct(marked / Math.max(1, hours))} of readings. Hover to read dates and values.`;
+    ` — ${pct(marked / Math.max(1, hours))} of readings. Hover to read dates and values.` +
+    (d.holdout ? ` The shaded part is held out for validation, so its marks stay hidden.` : '');
   $('#tl-charts').innerHTML = d.stations.map((s, i) => tlChart(s, d, i)).join('') + tlAxis(d);
   $$('svg.tl').forEach(tlHover);
 }
@@ -134,6 +253,11 @@ window.tlMarks = k => { TL.marks = k; loadTimeline(); };
 
 const TLW = 900, TLP = 8, TLTOP = 18, TLAX = 70;
 const tlX = (i, n) => TLP + i / (n - 1) * (TLW - TLP * 2);
+
+const tlTime = (t, d) => {
+  const t0 = new Date(d.t0.replace(' ', 'T')), t1 = new Date(d.t1.replace(' ', 'T'));
+  return TLP + (new Date(t.replace(' ', 'T')) - t0) / (t1 - t0) * (TLW - TLP * 2);
+};
 
 function tlChart(s, d, k) {
   const n = d.bins, Y = val => TLAX - (val - s.lo) / ((s.hi - s.lo) || 1) * (TLAX - TLTOP);
@@ -150,6 +274,7 @@ function tlChart(s, d, k) {
     <text x="${TLP}" y="12" font-size="12" font-weight="600" fill="var(--text-primary)">${s.name}</text>
     <text x="${TLW - TLP}" y="12" font-size="11" text-anchor="end" fill="var(--text-secondary)">${
       s.n_marked.toLocaleString()} hours red (${pct(s.n_marked / Math.max(1, s.n_hours))}) · ${fmt(s.lo, 1)}–${fmt(s.hi, 1)} ${u}</text>
+    ${d.holdout ? (x => `<rect x="${x.toFixed(1)}" y="${TLTOP}" width="${(TLW - TLP - x).toFixed(1)}" height="${TLAX - TLTOP}" fill="var(--text-secondary)" opacity=".12"/>`)(tlTime(d.holdout, d)) : ''}
     <line x1="${TLP}" y1="${TLAX}" x2="${TLW - TLP}" y2="${TLAX}" stroke="var(--line-strong)"/>
     <path d="${cols(s.env, 0.8)}" stroke="var(--series-1)" stroke-width="${w.toFixed(2)}" opacity=".8"/>
     <path d="${cols(s.red, 1.5)}" stroke="var(--critical)" stroke-width="${Math.max(2.2, w).toFixed(2)}"/>
@@ -197,7 +322,8 @@ async function loadCriteria() {
   if ($('#criteria').dataset.done) return;
   const c = await api('/api/criteria');
   const P = c.params, pr = k => `${Math.round((c.priors[k] ?? 0.5) * 100)}%`;
-  const ranges = c.ranges.map(r => `${niceVar(r.variable).replace(' (cloudiness)', '')} ${fmt(r.lo, 1)} to ${fmt(r.hi, 1)} ${r.unit}`.trim()).join('; ');
+  const ranges = c.ranges.map(r => `${niceVar(r.variable).replace(' (cloudiness)', '')} ${fmt(r.lo, 1)} to ${fmt(r.hi, 1)} ${r.unit}`.trim()).join('; ') ||
+    'no limits are known for this dataset, so this check is off';
   const rows = [
     [CHECK.sentinel, `The logger wrote an error code (${c.sentinels.join(', ')}) instead of a reading.`, pr('sentinel')],
     [CHECK.impossible, `The value is outside what is physically possible: ${ranges}.`, pr('impossible')],
@@ -315,12 +441,13 @@ async function loadQueue() {
   ].join('');
   renderBatch(st.batch_size || 30);
   renderUpdate(st);
+  renderSegments();
   renderDemo(st);
 
   if (st.status === 'running') {
     $('#review-cards').innerHTML =
       `<div class="panel empty"><strong>${st.message || 'Updating the timeline'}…</strong>
-       <div class="small muted" style="margin-top:6px">Applying your answers to the rest of the timeline.</div></div>`;
+       <div class="small muted" style="margin-top:6px">This can take a minute.</div></div>`;
     clearTimeout(loadQueue._t);
     loadQueue._t = setTimeout(() => { if (current === 'review') loadQueue(); }, 1500);
     return;
@@ -333,8 +460,9 @@ async function loadQueue() {
   if (!d.points.length) {
     $('#review-cards').innerHTML =
       `<div class="panel empty"><strong>Nothing left to review.</strong>
-       <div class="small muted" style="margin-top:6px">
-       Every reading the system was unsure about has been decided.</div></div>`;
+       <div class="small muted" style="margin-top:6px">${st.update?.walk
+         ? 'Every period has had its batch. Validate on the held-out part above to see how well it carries over.'
+         : 'Every reading the system was unsure about has been decided.'}</div></div>`;
     return;
   }
   $('#review-cards').innerHTML = d.points.map(card).join('');
@@ -373,6 +501,67 @@ function renderUpdate(st) {
 }
 window.setWalk = async k => { await post('/api/settings', {walk: k}); loadQueue(); };
 
+/* ---------- reviewing period by period, then validating ----------
+   Each period is measured the moment it comes up, before anyone has answered
+   about it: all it knows came from earlier periods, so this is a fair measure. */
+const arrow = (a, b, f) => `${f(a)} → <strong>${f(b)}</strong>`;
+
+async function renderSegments() {
+  const d = await api('/api/segments');
+  const count = n => (n ?? 0).toLocaleString();
+  const STATUS = {reviewed: 'reviewed, stays as it is', current: 'under review', upcoming: 'updates after each batch'};
+  const strip = d.segments.length ? `<div class="seg-strip" role="list" aria-label="Periods">${d.segments.map(s =>
+    `<div class="seg-cell ${s.status}" role="listitem" title="${s.period}: ${STATUS[s.status]}. ${count(s.needs_review)} open flags, ${count(s.answers)} answered">${s.period.replace(/^20/, "'")}</div>`).join('')}</div>` : '';
+  const rows = d.segments.filter(s => s.measured).map(s => {
+    const a = s.measured.without_memory, b = s.measured.with_memory;
+    const scored = !!b.score;
+    return `<tr><td class="nowrap">${s.period}${s.measured.clean ? '' : ' *'}</td>
+      <td class="num">${count(s.measured.answers)}</td>
+      <td class="num">${arrow(a.needs_review, b.needs_review, count)}</td>
+      ${scored ? `<td class="num">${arrow(a.score.fp, b.score.fp, count)}</td>
+        <td class="num">${arrow(a.score.precision, b.score.precision, pct)}</td>
+        <td class="num">${arrow(a.score.recall, b.score.recall, pct)}</td>` : ''}</tr>`;
+  });
+  const scored = d.segments.some(s => s.measured?.with_memory.score);
+  const tainted = d.segments.some(s => s.measured && !s.measured.clean);
+  const table = rows.length ? `<details ${d.frozen_until ? 'open' : ''}><summary>What each period looked like before anyone answered about it</summary>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Period</th><th class="num">Answers so far</th><th class="num">Left for review, no memory → memory</th>
+        ${scored ? `<th class="num">False alarms</th><th class="num">Precision</th><th class="num">Recall</th>` : ''}</tr></thead>
+      <tbody>${rows.join('')}</tbody></table></div>
+    <p class="small muted">Everything a period knows came from earlier periods, so this is a fair test of learning.
+      ${tainted ? '* Memory already held answers from this period or later, so this row is not a fair test.' : ''}</p></details>` : '';
+  $('#segments').innerHTML = strip + table + validationBlock(d);
+  const b = $('#btn-validate');
+  if (b) b.onclick = async () => { await post('/api/validate'); loadQueue(); };
+}
+
+function validationBlock(d) {
+  const held = d.split.validation;
+  if (!held) return `<p class="small muted seg-note">Nothing is held out for validation. Set a split in step 1 to have some.</p>`;
+  const v = d.validation;
+  const line = (name, f) => `<tr><td>${name}</td><td class="num">${f(v.without_memory)}</td><td class="num">${f(v.with_memory)}</td></tr>`;
+  const count = n => (n ?? 0).toLocaleString();
+  const table = v ? `<div class="table-wrap"><table>
+      <thead><tr><th>${v.period[0]} to ${v.period[1]}</th><th class="num">Checks alone</th><th class="num">With ${count(v.answers)} answers</th></tr></thead>
+      <tbody>
+        ${line('Flagged', x => count(x.flagged))}
+        ${line('Settled as errors', x => count(x.settled_error))}
+        ${line('Dismissed', x => count(x.settled_fine))}
+        ${line('Left for review', x => count(x.needs_review))}
+        ${v.scored ? line('Precision', x => pct(x.score.precision)) + line('Recall', x => pct(x.score.recall)) +
+          line('F1', x => pct(x.score.f1)) + line('False alarms', x => count(x.score.fp)) : ''}
+      </tbody></table></div>
+    ${v.scored ? '' : '<p class="small muted">No answer key, so this shows how the workload changed, not whether the decisions are right.</p>'}
+    ${v.n_answers_inside ? `<div class="notice warn">${count(v.n_answers_inside)} answers in memory come from inside this period, so the result is flattering.</div>` : ''}
+    ${v.looks > 1 ? `<p class="small muted">Run ${v.looks} times. Keep changing things until this looks good and it stops being a fair test.</p>` : ''}` : '';
+  return `<div class="validate-box">
+    <div class="row-between"><h3>Validation</h3>
+      <button class="action ${d.finished ? 'primary' : ''}" id="btn-validate">${v ? 'Validate again' : 'Validate on the held-out part'}</button></div>
+    <p class="small muted">Applies what was learned to data it has never asked about, read-only: nothing here goes into memory.
+      Best run once, after the last period.</p>${table}</div>`;
+}
+
 function updateSummary(x, st) {
   const num = n => (n || 0).toLocaleString();
   const rule = (r, verb) => `<li>${r.statement}
@@ -383,6 +572,7 @@ function updateSummary(x, st) {
     .map(([k, v]) => `${CHECK[k] || k}: ${num(v)}`).join(' · ');
   return `<div class="update-summary">
     <h3>${x.n_answers ? `Your last ${x.n_answers} answers updated the timeline` : 'The timeline was updated'}</h3>
+    ${st.update?.walk ? '<p class="small muted">Only later periods changed; periods already reviewed stay as they were.</p>' : ''}
     <div class="tiles">
       ${tile('Settled, no need to ask', num(x.settled_error + x.settled_fine), `${num(x.settled_error)} errors, ${num(x.settled_fine)} fine`)}
       ${tile('Now lean fine', num(x.leans_fine), 'were leaning error')}

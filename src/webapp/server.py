@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import re
+import shutil
 import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,13 +28,17 @@ import pandas as pd
 
 from review.points import REVIEWABLE_FLAGS, SEGMENT_FLAGS
 from tools.session import ORIGINAL_VALUE
-from webapp.state import STAGES, STATE
+from webapp import intake
+from webapp.state import STAGES, STATE, _between
 
 STATIC = Path(__file__).parent / "static"
 
 # Readings sent either side of a flagged point -- enough for the widest zoom
 # (three weeks), so zooming never needs another request.
 CONTEXT_HOURS = 252
+
+UPLOADS = Path("uploads")
+MAX_UPLOAD_BYTES = 2 * 1024**3
 
 
 def _jsonable(x):
@@ -172,6 +178,39 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
+    def _upload(self, name: str):
+        """Receive a CSV as the raw request body, and say how it reads.
+
+        Requiring a type a plain web form cannot send keeps other sites open in
+        the browser from posting files to this local server.
+        """
+        size = int(self.headers.get("Content-Length") or 0)
+        problem = ("Send the file as text/csv." if self.headers.get("Content-Type") != "text/csv"
+                   else "The file is empty." if not size
+                   else "Files over 2 GB are not supported." if size > MAX_UPLOAD_BYTES else None)
+        if problem:
+            self.close_connection = True
+            return self._send({"ok": False, "error": problem})
+        stem = re.sub(r"[^\w-]+", "_", Path(name).stem).strip("_")[:60] or "upload"
+        slug, n = stem, 1
+        while (UPLOADS / slug).exists():
+            n += 1
+            slug = f"{stem}-{n}"
+        folder = UPLOADS / slug
+        folder.mkdir(parents=True)
+        with open(folder / "original.csv", "wb") as f:
+            left = size
+            while left:
+                chunk = self.rfile.read(min(left, 1024 * 1024))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+        seen = intake.inspect(folder / "original.csv", None, slug)
+        if not seen.get("columns"):          # nothing readable: nothing worth keeping
+            shutil.rmtree(folder)
+        return self._send({**seen, "id": slug, "name": name})
+
     # -- routes --------------------------------------------------------------
 
     def do_GET(self):
@@ -218,6 +257,12 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/criteria":
                 return self._send(criteria())
 
+            if u.path == "/api/split":
+                return self._send(STATE.split_info())
+
+            if u.path == "/api/segments":
+                return self._send(STATE.segments_view())
+
             if u.path == "/api/queue":
                 limit = int(q.get("limit", ["12"])[0])
                 out = []
@@ -243,8 +288,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path == "/api/upload":
+            return self._upload(parse_qs(u.query).get("name", ["upload.csv"])[0])
         body = self._body()
         try:
+            if u.path in ("/api/split", "/api/validate", "/api/dataset/use") and STATE.status == "running":
+                return self._send({"ok": False, "error": "Something is still running; try again in a moment."})
+
+            if u.path == "/api/split":
+                return self._send(STATE.set_split(body.get("train_start"), body.get("train_end")))
+
+            if u.path == "/api/validate":
+                STATE.status = "running"          # before the first poll can see "ready"
+                threading.Thread(target=STATE.run_validation, daemon=True).start()
+                return self._send({"ok": True})
+
+            if u.path == "/api/dataset/inspect":
+                folder = _upload_folder(body.get("id"))
+                if folder is None:
+                    return self._send({"ok": False, "error": "That upload is gone; upload the file again."})
+                return self._send({**intake.inspect(folder / "original.csv", body.get("mapping"), folder.name),
+                                   "id": folder.name})
+
+            if u.path == "/api/dataset/use":
+                return self._send(_use_upload(body))
+
             if u.path == "/api/run":
                 if STATE.status == "running":
                     return self._send({"ok": False, "error": "already running"})
@@ -309,6 +377,34 @@ class Handler(BaseHTTPRequestHandler):
             return self._send({"error": "unknown endpoint"}, 404)
         except Exception:
             return self._send({"error": traceback.format_exc(limit=3)}, 500)
+
+
+def _upload_folder(upload_id) -> Path | None:
+    """The folder of an upload named by the page; never anything outside uploads/."""
+    if not isinstance(upload_id, str) or not re.fullmatch(r"[\w-]+", upload_id):
+        return None
+    folder = UPLOADS / upload_id
+    return folder if (folder / "original.csv").exists() else None
+
+
+def _use_upload(body: dict) -> dict:
+    """Make an upload the working dataset, split as proposed or as the analyst changed it."""
+    folder = _upload_folder(body.get("id"))
+    if folder is None:
+        return {"ok": False, "error": "That upload is gone; upload the file again."}
+    seen = intake.inspect(folder / "original.csv", body.get("mapping"), folder.name)
+    if not seen["ok"]:
+        return {"ok": False, "error": seen.get("error") or "This file cannot be used."}
+    split = seen["split"]
+    try:
+        end = str(pd.Timestamp(body["train_end"])) if body.get("train_end") else None
+    except ValueError:
+        return {"ok": False, "error": "Dates must look like 2018-01-01."}
+    if "train_end" in body and end != split["train_end"]:
+        split = {**split, "train_end": end, "val_start": end, "reasons": ["You set this split."], "warnings": []}
+    intake.save_dataset(folder, folder.name, seen["mapping"], split)
+    STATE.use_dataset(folder, folder / "knowledge")
+    return {"ok": True}
 
 
 def _start_update_if_due(out: dict) -> dict:
@@ -425,8 +521,15 @@ def _check_marks() -> pd.DataFrame | None:
     cols = [c for c in REVIEWABLE_FLAGS if c in df.columns]
     if not cols:
         return df.iloc[:0][["timestamp", "sensor_id", "variable"]]
-    return df.loc[df[cols].any(axis=1), ["timestamp", "sensor_id", "variable"]].astype(
+    marks = df.loc[df[cols].any(axis=1), ["timestamp", "sensor_id", "variable"]].astype(
         {"sensor_id": str, "variable": str})
+    if not STATE.frozen_until:
+        return marks
+    # Reviewed periods show the flags as they were reviewed, not the latest scan's.
+    reviewed = [(pd.Timestamp(p.timestamp), p.sensor_id, p.variable)
+                for p in STATE.points if p.timestamp < STATE.frozen_until]
+    later = marks[marks["timestamp"] >= pd.Timestamp(STATE.frozen_until)]
+    return pd.concat([pd.DataFrame(reviewed, columns=list(later.columns)).drop_duplicates(), later])
 
 
 def timeline(variable: str, marks: str) -> dict:
@@ -451,6 +554,10 @@ def timeline(variable: str, marks: str) -> dict:
     if not sources.get(marks):
         marks = "record" if sources["record"] else "checks"
     mark = record if marks == "record" else _check_marks()
+    split = STATE.split_info()
+    holdout = (split["validation"] or {}).get("start")
+    if holdout and mark is not None:         # the holdout's answers stay out of sight
+        mark = _between(mark, None, holdout)
 
     t0, t1 = df["timestamp"].min(), df["timestamp"].max()
     span = max(1.0, (t1 - t0).total_seconds())
@@ -502,6 +609,7 @@ def timeline(variable: str, marks: str) -> dict:
     stations.sort(key=lambda s: (s["order"], s["sensor_id"]))
     return {"ok": True, "variable": variable, "variables": variables, "marks": marks,
             "sources": sources, "t0": str(t0), "t1": str(t1), "bins": TIMELINE_BINS,
+            "train_start": split["train_start"], "train_end": split["train_end"], "holdout": holdout,
             "unit": _display_units().get(variable, ""), "stations": stations}
 
 

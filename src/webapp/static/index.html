@@ -24,9 +24,19 @@
   <!-- 1. THE DATA ------------------------------------------------------- -->
   <section class="view active" id="view-overview">
     <div class="panel">
-      <h2>What you are working with</h2>
+      <div class="row-between">
+        <h2>What you are working with</h2>
+        <button class="action" id="upload-btn">Upload a CSV</button>
+        <input type="file" id="upload-file" accept=".csv,.tsv,.txt" hidden>
+      </div>
       <p class="muted small" id="ov-source">Loading…</p>
       <div class="tiles" id="ov-tiles"></div>
+      <div id="upload-flow"></div>
+    </div>
+
+    <div class="panel" id="split-panel">
+      <h2>Training and validation</h2>
+      <div id="split"></div>
     </div>
 
     <div class="panel" id="tl-panel">
@@ -101,12 +111,14 @@
         <div id="batch" class="batch"></div>
       </div>
       <p class="muted small">
-        The readings where your answer teaches the system most. Each answer
-        re-scores similar readings at once, and each finished batch updates the
-        rest of the timeline, so you are not asked about the same issue again.
+        Reviewed in time order, a quarter at a time: each batch asks about the
+        readings in one quarter where your answer teaches the system most, then
+        updates every later quarter and moves on. Quarters already reviewed stay
+        as they were, and you are not asked about the same issue again.
       </p>
       <div class="tiles" id="rev-tiles" style="margin-top:12px"></div>
       <div id="update-bar" class="update-bar"></div>
+      <div id="segments"></div>
       <div id="update-summary"></div>
       <div id="demo" class="demo" style="display:none">
         <h3>Demo: answer from the technician's record</h3>

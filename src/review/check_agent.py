@@ -30,7 +30,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from domain import UNITS
+import domain
 from review.distill import _extract_json
 from review.loop import scan
 from tools.learned_checks import (
@@ -175,7 +175,7 @@ def missed_summary(bench: Bench, covered: np.ndarray | None = None, n_examples: 
     months = pd.Series(bench.feats["month"].to_numpy()[missed]).value_counts().sort_index()
     out = {
         "measurement": bench.variable,
-        "unit": UNITS.get(bench.variable, ""),
+        "unit": domain.UNITS.get(bench.variable, ""),
         "fault_hours": int(bench.fault.sum()),
         "caught_by_builtin_checks": int((bench.fault & bench.flagged).sum()),
         "still_missed": int(missed.sum()),
@@ -292,7 +292,7 @@ def design_with_model(bench: Bench, provider, rounds: int = 4, log=print) -> dic
         for check in select(tried, bench):
             covered |= run_check(check, bench)
         message = (
-            f"Measurement: {bench.variable} ({UNITS.get(bench.variable, '')}), stations: "
+            f"Measurement: {bench.variable} ({domain.UNITS.get(bench.variable, '')}), stations: "
             f"{', '.join(sorted(sites))}.\n\nFaults still missed"
             f"{' after the checks that pass so far' if r > 1 else ''}, against normal readings:\n"
             + json.dumps(missed_summary(bench, covered), indent=1)

@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from domain import SENTINEL_CODES, UNITS, VALID_RANGES
+import domain
 from tools.session import ORIGINAL_VALUE, CleaningSession
 
 # --------------------------------------------------------------------------
@@ -70,8 +70,8 @@ def reading_features(frame: pd.DataFrame) -> pd.DataFrame:
     """
     col = ORIGINAL_VALUE if ORIGINAL_VALUE in frame.columns else "value"
     raw = frame[col].astype(float)
-    bad = raw.isin(SENTINEL_CODES)
-    for variable, (lo, hi) in VALID_RANGES.items():
+    bad = raw.isin(domain.SENTINEL_CODES)
+    for variable, (lo, hi) in domain.VALID_RANGES.items():
         m = frame["variable"] == variable
         bad |= m & ((raw < lo) | (raw > hi))
     plausible = raw.where(~bad)
@@ -124,7 +124,7 @@ def reading_features(frame: pd.DataFrame) -> pd.DataFrame:
 # --------------------------------------------------------------------------
 
 def _value_bounds(variable: str) -> tuple[float, float]:
-    lo, hi = VALID_RANGES.get(variable, (-1e9, 1e9))
+    lo, hi = domain.VALID_RANGES.get(variable, (-1e9, 1e9))
     return float(lo), float(hi)
 
 
@@ -157,7 +157,7 @@ def validate_check(check: dict, sites: set[str]) -> tuple[bool, str]:
     if kind not in CHECK_TYPES:
         return False, f"unknown check type {kind!r}"
     variable = check.get("variable")
-    if variable not in VALID_RANGES:
+    if variable not in domain.VALID_RANGES:
         return False, f"unknown measurement {variable!r}"
     try:
         k = float(check["k"])
@@ -190,7 +190,7 @@ def describe(check: dict) -> str:
 
 
 def _unit(variable: str) -> str:
-    unit = UNITS.get(variable, "")
+    unit = domain.UNITS.get(variable, "")
     return "" if unit == "std" else unit          # pH has no unit to print
 
 

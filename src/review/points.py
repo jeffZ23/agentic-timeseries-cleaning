@@ -30,7 +30,7 @@ from dataclasses import asdict, dataclass, field
 import numpy as np
 import pandas as pd
 
-from domain import VALID_RANGES
+import domain
 from review.peers import peer_agreement
 from tools.session import ORIGINAL_VALUE, CleaningSession
 
@@ -255,7 +255,7 @@ def extract_points(session: CleaningSession, max_points: int = 60000) -> list[An
 
         # Series-level context, computed once, with out-of-range readings
         # excluded so a -999999 cannot define the scale it is measured against.
-        lo, hi = VALID_RANGES.get(variable, (-np.inf, np.inf))
+        lo, hi = domain.VALID_RANGES.get(variable, (-np.inf, np.inf))
         plausible = values.copy()
         plausible[(plausible < lo) | (plausible > hi)] = np.nan
         med = float(np.nanmedian(plausible)) if np.isfinite(plausible).any() else 0.0

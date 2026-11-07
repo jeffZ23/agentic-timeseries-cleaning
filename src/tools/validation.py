@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from domain import SENTINEL_CODES, VALID_RANGES
+import domain
 from tools.session import CleaningSession, timed
 
 
@@ -37,14 +37,14 @@ def validate_ranges(
     flag_sentinel = session.ensure_flag("sentinel")
     flag_range = session.ensure_flag("impossible")
 
-    sentinels = np.array(SENTINEL_CODES, dtype=float)
+    sentinels = np.array(domain.SENTINEL_CODES, dtype=float)
     values = df["value"].to_numpy(dtype=float)
 
     n_sentinel = 0
     n_range = 0
     per_variable: dict[str, dict] = {}
 
-    for variable, (low, high) in VALID_RANGES.items():
+    for variable, (low, high) in domain.VALID_RANGES.items():
         mask_var = (df["variable"] == variable).to_numpy()
         if not mask_var.any():
             continue
@@ -70,6 +70,18 @@ def validate_ranges(
             "sentinel": int(is_sentinel.sum()),
             "out_of_range": int(is_range.sum()),
         }
+
+    # A measurement the domain sets no limits for can still carry error codes.
+    for variable in df["variable"].unique():
+        if variable in domain.VALID_RANGES:
+            continue
+        idx = np.where((df["variable"] == variable).to_numpy())[0]
+        is_sentinel = np.isin(values[idx], sentinels)
+        df.loc[df.index[idx[is_sentinel]], flag_sentinel] = True
+        if drop_to_nan:
+            values[idx[is_sentinel]] = np.nan
+        n_sentinel += int(is_sentinel.sum())
+        per_variable[variable] = {"sentinel": int(is_sentinel.sum()), "out_of_range": 0}
 
     if drop_to_nan:
         df["value"] = values

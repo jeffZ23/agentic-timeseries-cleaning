@@ -19,7 +19,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from domain import UNITS
+import domain
 
 
 def _code(c) -> str:
@@ -54,23 +54,23 @@ class TechnicianReviewer:
         row = self.lookup(point)
         if row is None or row["label"] not in ("anomaly", "clean"):
             return None
-        unit = UNITS.get(point.variable, "")
+        unit = domain.UNITS.get(point.variable, "")
         raw, cor = row["raw"], row["corrected"]
 
         if row["label"] == "anomaly":
             code = _code(row["code"])
+            marked = "Technician marked this reading" + (f" (qualifier {code})" if code != "?" else "")
             if row["action"] == "deleted" or not np.isfinite(cor):
                 return "anomaly", (
-                    f"Technician marked this reading (qualifier {code}) and "
-                    "removed it from the record."
+                    f"{marked} and removed it from the record."
                 )
             if row["action"] == "replaced" and np.isfinite(raw):
                 return "anomaly", (
-                    f"Technician marked this reading (qualifier {code}) and replaced "
+                    f"{marked} and replaced "
                     f"{_num(raw)} with {_num(cor)} {unit}."
                 )
             return "anomaly", (
-                f"Technician marked this reading (qualifier {code}) but kept the value."
+                f"{marked} but kept the value."
             )
 
         if np.isfinite(raw) and np.isfinite(cor) and not np.isclose(raw, cor, atol=1e-6):

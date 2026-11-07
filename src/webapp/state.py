@@ -10,13 +10,15 @@ loses nothing but the scroll position.
 from __future__ import annotations
 
 import datetime as _dt
+import gzip
 import json
 import threading
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import pandas as pd
 
+import domain
 from review.knowledge import KnowledgeBase
 from review.memory import MemoryStore
 from review.points import (
@@ -36,6 +38,32 @@ from review.loop import STAGES, scan  # noqa: E402  (shared with the experiments
 # Who answered, when an answer comes from the technician's record (demo) --
 # the same name the experiments record, so the ledger reads the same either way.
 RECORD = "technician"
+SAVED_PROGRESS = "segments.json"
+SAVED_REVIEWED = "reviewed_points.json.gz"
+
+
+def _period_bounds(period: str) -> tuple[str, str]:
+    """Where a period like 2014Q1 or 2014-01 starts, and where the next one does."""
+    p = pd.Period(period, freq="Q" if "Q" in period else "M")
+    return str(p.start_time), str((p + 1).start_time)
+
+
+def _between(frame: pd.DataFrame, start: str | None, end: str | None) -> pd.DataFrame:
+    """Rows from `start` up to, not including, `end`."""
+    keep = pd.Series(True, index=frame.index)
+    if start:
+        keep &= frame["timestamp"] >= pd.Timestamp(start)
+    if end:
+        keep &= frame["timestamp"] < pd.Timestamp(end)
+    return frame[keep]
+
+
+def _tally(points: list[AnomalyPoint]) -> dict:
+    """How a set of flags stands: settled either way, or waiting for someone."""
+    errors = sum(p.label == "anomaly" or (p.label is None and p.verdict == "definite") for p in points)
+    fine = sum(p.label == "normal" or (p.label is None and p.verdict == "likely_false") for p in points)
+    return {"flagged": len(points), "settled_error": errors, "settled_fine": fine,
+            "needs_review": len(points) - errors - fine}
 
 
 @dataclass
@@ -106,6 +134,167 @@ class AppState:
     # month or quarter.
     walk: str = ""
     period: str | None = None
+    # Reviewed periods stay as they were reviewed: an update only changes
+    # readings from this time on. None until a period has been finished.
+    frozen_until: str | None = None
+    # How each period looked just before anyone answered about it.
+    curve: list = field(default_factory=list)
+    fresh_points: list | None = None
+
+    # Which part of the record is reviewed, and which is held out to validate on.
+    # Questions only ever come from the training part; the holdout is not loaded
+    # until validation runs. It may be a separate folder (validation_dir).
+    train_start: str | None = None
+    train_end: str | None = None
+    val_start: str | None = None
+    validation_dir: Path | None = None
+    split_note: dict = field(default_factory=dict)
+    split_ready: bool = False
+    validation: dict | None = None
+
+    # -- which dataset, and how it is split --------------------------------------
+
+    def use_dataset(self, data_dir: Path, knowledge_dir: Path | None = None) -> None:
+        """Start on a dataset from a clean slate. Memory is kept on disk per folder."""
+        self.data_dir = Path(data_dir)
+        if knowledge_dir is not None:
+            self.knowledge_dir = Path(knowledge_dir)
+        self.memory = self.knowledge = self.session = self.raw = None
+        self.points, self.adjustments, self.queue, self.stage_log = [], [], [], []
+        self.status, self.message, self.error = "idle", "", ""
+        self.key_path, self.answer_key, self.truth, self.split = None, None, None, ""
+        self.unanswerable, self.progress, self.pending_rules = set(), [], []
+        self.distilled_ids = set()
+        self.answers_since_update, self.last_update, self.baseline = 0, None, {}
+        self._reset_segments()
+        self.train_start = self.train_end = self.val_start = self.validation_dir = None
+        self.split_note, self.split_ready = {}, False
+        meta = self._metadata()
+        if meta.get("domain"):               # an upload: nothing from another river applies
+            domain.activate(meta["domain"])
+            self.checks = []
+
+    def _reset_segments(self) -> None:
+        self.period = self.frozen_until = self.validation = self.fresh_points = None
+        self.curve = []
+
+    def _metadata(self) -> dict:
+        path = self.data_dir / "metadata.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def ensure_split(self) -> None:
+        """Settle the split once per dataset: saved, shipped with the data, or proposed."""
+        if self.split_ready:
+            return
+        self.split_ready = True
+        if self._restore_progress():
+            return
+        meta = self._metadata()
+        kind = meta.get("split", "")
+        sibling = self.data_dir.parent / "validation"
+        if meta.get("review_split"):
+            chosen = meta["review_split"]
+            self.train_start, self.train_end = chosen.get("train_start"), chosen.get("train_end")
+            self.val_start = chosen.get("val_start")
+            self.split_note = {k: chosen.get(k, []) for k in ("reasons", "warnings")}
+        elif kind == "learn" and (sibling / "dirty.csv").exists():
+            self.validation_dir = sibling
+            self.split_note = {"reasons": ["This dataset comes with its own validation year, kept in a separate folder."],
+                               "warnings": []}
+        elif kind:                           # already one side of a split
+            self.split_note = {"reasons": [f"This folder is the {kind} part of a split made earlier, "
+                                           "so all of it is reviewed and nothing is held out."], "warnings": []}
+        elif (self.data_dir / "dirty.csv").exists():
+            from webapp.intake import propose_split
+            chosen = propose_split(pd.read_csv(self.data_dir / "dirty.csv", parse_dates=["timestamp"],
+                                               dtype={"sensor_id": str}))
+            self.train_start, self.train_end = chosen["train_start"], chosen["train_end"]
+            self.val_start = chosen["val_start"]
+            self.split_note = {k: chosen[k] for k in ("reasons", "warnings")}
+
+    def split_info(self) -> dict:
+        self.ensure_split()
+        holdout = None
+        if self.validation_dir is not None:
+            holdout = {"source": str(self.validation_dir), "separate": True, "start": None}
+        elif self.val_start:
+            holdout = {"source": str(self.data_dir), "separate": False, "start": self.val_start}
+        return {"train_start": self.train_start, "train_end": self.train_end,
+                "validation": holdout, **self.split_note, "reviewed_until": self.frozen_until}
+
+    def set_split(self, train_start: str | None, train_end: str | None) -> dict:
+        """Change what is reviewed. What follows the training part becomes the holdout."""
+        try:
+            start = str(pd.Timestamp(train_start)) if train_start else None
+            end = str(pd.Timestamp(train_end)) if train_end else None
+        except ValueError:
+            return {"ok": False, "error": "Dates must look like 2018-01-01."}
+        if start and end and start >= end:
+            return {"ok": False, "error": "Training must start before it ends."}
+        self.ensure_split()
+        self.train_start, self.train_end = start, end
+        if self.validation_dir is None:
+            self.val_start = end
+        self.split_note = {"reasons": ["You set this split."], "warnings": []}
+        self.session, self.raw = None, None
+        self.points, self.adjustments, self.queue, self.stage_log, self.progress = [], [], [], [], []
+        self.answers_since_update, self.last_update, self.baseline = 0, None, {}
+        self.status, self.message = "idle", ""
+        self._reset_segments()
+        self.open_memory()
+        (self.knowledge_dir / SAVED_REVIEWED).unlink(missing_ok=True)
+        self._save_progress()
+        return {"ok": True, **self.split_info()}
+
+    # -- progress that must outlive the process --------------------------------
+
+    def _save_progress(self, write_reviewed: bool = False) -> None:
+        self.knowledge_dir.mkdir(parents=True, exist_ok=True)
+        (self.knowledge_dir / SAVED_PROGRESS).write_text(json.dumps({
+            "data_dir": str(self.data_dir),
+            "train_start": self.train_start, "train_end": self.train_end, "val_start": self.val_start,
+            "validation_dir": str(self.validation_dir) if self.validation_dir else None,
+            "split_note": self.split_note, "walk": self.walk, "period": self.period,
+            "frozen_until": self.frozen_until, "curve": self.curve,
+            "validation": self.validation, "progress": self.progress,
+        }, indent=1))
+        if write_reviewed and self.frozen_until:
+            reviewed = [asdict(p) for p in self.points if p.timestamp < self.frozen_until]
+            with gzip.open(self.knowledge_dir / SAVED_REVIEWED, "wt") as f:
+                json.dump(reviewed, f)
+
+    def _restore_progress(self) -> bool:
+        path = self.knowledge_dir / SAVED_PROGRESS
+        if not path.exists():
+            return False
+        saved = json.loads(path.read_text())
+        if saved.get("data_dir") != str(self.data_dir):
+            return False
+        self.train_start, self.train_end = saved["train_start"], saved["train_end"]
+        self.val_start = saved["val_start"]
+        self.validation_dir = Path(saved["validation_dir"]) if saved["validation_dir"] else None
+        self.split_note, self.walk, self.period = saved["split_note"], saved["walk"], saved["period"]
+        self.frozen_until, self.curve = saved["frozen_until"], saved["curve"]
+        self.validation, self.progress = saved["validation"], saved["progress"]
+        return True
+
+    def _reviewed_points(self) -> list[AnomalyPoint]:
+        """The readings of finished periods, exactly as they were left."""
+        if self.frozen_until is None:
+            return []
+        if self.points:
+            return [p for p in self.points if p.timestamp < self.frozen_until]
+        path = self.knowledge_dir / SAVED_REVIEWED
+        if not path.exists():
+            return []
+        with gzip.open(path, "rt") as f:
+            return [AnomalyPoint(**d) for d in json.load(f)]
+
+    def _live(self) -> list[AnomalyPoint]:
+        """The flags an answer or an update may still change."""
+        if self.frozen_until is None:
+            return self.points
+        return [p for p in self.points if p.timestamp >= self.frozen_until]
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -127,6 +316,7 @@ class AppState:
             self.stage_log = []
             self.error = ""
             self.open_memory()
+            self.ensure_split()
 
             dirty = self.data_dir / "dirty.csv"
             if not dirty.exists():
@@ -134,6 +324,9 @@ class AppState:
 
             self.message = "Loading readings"
             self.session = CleaningSession.from_csv(str(dirty))
+            self.session.frame = _between(self.session.frame, self.train_start, self.train_end).reset_index(drop=True)
+            if self.session.frame.empty:
+                raise ValueError("No readings in the training period.")
             self.raw = self.session.frame.copy()
             self._load_answer_key()
 
@@ -147,17 +340,24 @@ class AppState:
                 checks=self.checks,
             )
             self.pending_rules = self.answers_for_rules()
-            self.points = result["points"]
+            # An update only reaches forward: the period just finished, and those
+            # before it, stay as they were reviewed.
+            finished = advance and self.walk and self.period
+            frozen_until = _period_bounds(self.period)[1] if finished else self.frozen_until
+            self.frozen_until = frozen_until
+            self.points = self._reviewed_points() + [p for p in result["points"]
+                                                     if frozen_until is None or p.timestamp >= frozen_until]
             self.adjustments = result["adjustments"]
 
-            self.period = self._next_period(after=self.period if advance else None,
-                                            current=self.period)
+            self.period = self._next_period(current=self.period)
             self.queue = self._next_questions()
             self._checkpoint(event)
+            self._record_period()
             self.answers_since_update = 0
             if on_done:
                 on_done()
             self.baseline = self._snapshot()
+            self._save_progress(write_reviewed=bool(finished))
             self.status = "ready"
             self.message = "Ready for review"
         except Exception as exc:  # surfaced in the interface, not swallowed
@@ -175,7 +375,7 @@ class AppState:
         meta = self.data_dir / "metadata.json"
         self.split = json.loads(meta.read_text()).get("split", "") if meta.exists() else ""
         self.key_path, self.answer_key, self.truth = path, None, None
-        self.unanswerable, self.progress = set(), []
+        self.unanswerable = set()
         if not path.exists():
             return
         self.message = "Loading the technician's answer key"
@@ -192,7 +392,7 @@ class AppState:
         """Score the current decisions against the record, for the progress table."""
         if self.truth is None:
             return
-        s = score(self.points, self.truth)
+        s = score(self.points, _between(self.truth, self.train_start, self.train_end))
         self.progress.append({
             "event": event,
             "answers": self.memory.stats()["n_decisions"] if self.memory is not None else 0,
@@ -230,7 +430,8 @@ class AppState:
                             "label": p.label, "reason": p.label_reason})
         self.queue = [p for p in self.queue if p.id not in self.unanswerable]
         after = self._after_answer()
-        after["update_due"] = self.answers_since_update > 0   # the whole batch is in
+        # The whole batch is in, or nothing here can be answered and it is time to move on.
+        after["update_due"] = self.answers_since_update > 0 or not self.queue
         return {"ok": True, "answered": len(answers), "skipped": skipped,
                 "n_errors": sum(a["label"] == "anomaly" for a in answers),
                 "answers": answers, **after}
@@ -261,13 +462,20 @@ class AppState:
         return {"ok": True, "batch_size": self.batch_size, "n_queue": len(self.queue)}
 
     def set_walk(self, walk: str) -> dict:
-        """Review the whole timeline at once, or walk forward period by period."""
+        """Review the whole timeline at once, or walk forward period by period.
+
+        The whole timeline re-scores every reading on each update, so nothing
+        stays frozen once it is chosen.
+        """
         if walk not in ("", "M", "Q"):
             return {"ok": False, "error": "walk must be '', 'M' or 'Q'"}
         self.walk = walk
+        if not walk:
+            self.frozen_until = None
         self.period = self._next_period()
         if self.points:
             self.queue = self._next_questions()
+        self._save_progress()
         return {"ok": True, "walk": self.walk, "period": self.period, "n_queue": len(self.queue)}
 
     # -- which questions come next -------------------------------------------
@@ -282,7 +490,7 @@ class AppState:
         finished there, otherwise from `current` on."""
         if not self.walk:
             return None
-        periods = sorted({self._period_of(p) for p in self.points
+        periods = sorted({self._period_of(p) for p in self._live()
                           if not p.is_labeled and p.verdict == "dubious"})
         if after is not None:
             return next((q for q in periods if q > after), None)
@@ -298,6 +506,121 @@ class AppState:
                         if self.memory is not None else [])
         return [p for p in select_active_batch(pool, budget=self.batch_size, answered=answered)
                 if p.id not in self.unanswerable]
+
+    # -- how each period looked before anyone answered about it ------------------
+
+    def _without_memory(self) -> list[AnomalyPoint]:
+        """The checks alone over the training part: what learning is compared with."""
+        if self.fresh_points is None:
+            self.message = "Measuring the checks without any memory, to compare against"
+            bare = CleaningSession(frame=self.raw.copy())
+            self.fresh_points = scan(bare, checks=self.checks)["points"]
+        return self.fresh_points
+
+    def _record_period(self) -> None:
+        """Score the next period as it stands, before any answer about it exists.
+
+        Everything the system knows about this period came from earlier ones, so
+        this is a fair measure of what it learned, unlike scoring data it has
+        been told the answers to. `clean` is false if memory already holds an
+        answer from this period or later, as with memory brought from elsewhere.
+        """
+        if not self.walk or not self.period:
+            return
+        start, end = _period_bounds(self.period)
+        answers = self.memory.labeled_examples() if self.memory is not None else []
+        inside = lambda p: start <= p.timestamp < end
+        now = [p for p in self.points if inside(p)]
+        fresh = [p for p in self._without_memory() if inside(p)]
+        row = {"period": self.period, "answers": len(answers),
+               "clean": not any((a.get("timestamp") or "") >= start for a in answers),
+               "with_memory": _tally(now), "without_memory": _tally(fresh)}
+        if self.truth is not None:
+            key = _between(self.truth, start, end)
+            row["with_memory"]["score"] = score(now, key)
+            row["without_memory"]["score"] = score(fresh, key)
+        old = next((r for r in self.curve if r["period"] == self.period), None)
+        if old is None:
+            self.curve.append(row)
+        elif row["clean"] or not old["clean"]:   # never lose a fair measurement to a tainted one
+            self.curve[self.curve.index(old)] = row
+
+    def segments_view(self) -> dict:
+        """Every period of the training part: reviewed, under review, or to come."""
+        self.ensure_split()
+        rows, curve = [], {r["period"]: r for r in self.curve}
+        if self.walk and self.points:
+            by_period: dict[str, list] = {}
+            for p in self.points:
+                by_period.setdefault(self._period_of(p), []).append(p)
+            first, last = min(by_period), max(by_period)
+            for period in pd.period_range(first, last, freq="Q" if self.walk == "Q" else "M"):
+                name = f"{period.year}Q{period.quarter}" if self.walk == "Q" else str(period)
+                points = by_period.get(name, [])
+                end = _period_bounds(name)[1]
+                rows.append({
+                    "period": name,
+                    "status": ("reviewed" if self.frozen_until and end <= self.frozen_until
+                               else "current" if name == self.period else "upcoming"),
+                    "answers": sum(p.label_source in ("human", "ledger") for p in points),
+                    **_tally(points), "measured": curve.get(name),
+                })
+        return {"walk": self.walk, "period": self.period, "frozen_until": self.frozen_until,
+                "segments": rows, "finished": bool(self.walk and self.points and not self.period),
+                "validation": self.validation, "split": self.split_info()}
+
+    # -- validation ---------------------------------------------------------------
+
+    def run_validation(self) -> None:
+        """Apply what was learned to the held-out part, and to nothing else.
+
+        Read-only for memory, and these readings never enter the questions.
+        Measured with and without memory, so the difference is what learning did.
+        """
+        looks = (self.validation or {}).get("looks", 0)
+        self.status, self.error = "running", ""
+        try:
+            self.open_memory()
+            self.ensure_split()
+            folder = self.validation_dir or self.data_dir
+            if self.validation_dir is None and not self.val_start:
+                raise ValueError("Nothing is held out for validation.")
+            self.message = "Loading the held-out readings"
+            frame = pd.read_csv(folder / "dirty.csv", parse_dates=["timestamp"], dtype={"sensor_id": str})
+            if self.validation_dir is None:
+                frame = _between(frame, self.val_start, None).reset_index(drop=True)
+            if frame.empty:
+                raise ValueError("No readings in the held-out part.")
+            first, last = str(frame["timestamp"].min()), str(frame["timestamp"].max())
+
+            self.message = "Validating with what was learned"
+            learned = scan(CleaningSession(frame=frame.copy()), self.memory, self.knowledge,
+                           checks=self.checks)["points"]
+            self.message = "Validating without memory, to compare"
+            bare = scan(CleaningSession(frame=frame.copy()), checks=self.checks)["points"]
+            result = {"with_memory": _tally(learned), "without_memory": _tally(bare)}
+
+            path = folder / "truth.csv"
+            if path.exists():
+                self.message = "Scoring against the answer key"
+                key = pd.read_csv(path, usecols=["timestamp", "sensor_id", "variable", "label"],
+                                  parse_dates=["timestamp"], dtype={"sensor_id": str})
+                key = key[(key["timestamp"] >= frame["timestamp"].min()) & (key["timestamp"] <= frame["timestamp"].max())]
+                result["with_memory"]["score"] = score(learned, key)
+                result["without_memory"]["score"] = score(bare, key)
+            answers = self.memory.labeled_examples()
+            self.validation = {
+                **result, "period": [first[:10], last[:10]], "source": str(folder),
+                "scored": path.exists(), "answers": len(answers), "looks": looks + 1,
+                # Answers from inside the holdout would make this result flattering.
+                "n_answers_inside": sum(first <= (a.get("timestamp") or "") <= last for a in answers),
+                "ran_at": _dt.datetime.now().isoformat(timespec="seconds"),
+            }
+            self._save_progress()
+            self.message = ""
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+        self.status = "ready" if self.points else "idle"
 
     # -- updating the timeline after a batch ------------------------------------
 
@@ -321,7 +644,7 @@ class AppState:
             except Exception as exc:     # the answers stay queued for the next batch
                 rules = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         self.message = "Updating the timeline"
-        self.run_pipeline(event=f"Updated after {n} answers" if n else "Updated", advance=n > 0,
+        self.run_pipeline(event=f"Updated after {n} answers" if n else "Updated", advance=n > 0 or not self.queue,
                           on_done=lambda: setattr(self, "last_update",
                                                   self._what_changed(before, n, rules, answered)))
 
@@ -461,7 +784,7 @@ class AppState:
             self.knowledge.load()
             # New rules re-score what is still open, so the next question
             # already reflects them.
-            self.knowledge.apply(self.points)
+            self.knowledge.apply(self._live())
             self.queue = [p for p in self.queue if not p.is_labeled]
         return {"ok": True, "n_answers": len(fresh), "n_rules": out["n_items"],
                 "rules": out["items"], "rejected": out["rejected"]}
@@ -471,7 +794,7 @@ class AppState:
     def stretch_of(self, point: AnomalyPoint) -> list[AnomalyPoint]:
         """Every point in the same contiguous flagged run as `point`, itself included."""
         return sorted(
-            (p for p in self.points
+            (p for p in self._live()
              if p.sensor_id == point.sensor_id and p.variable == point.variable
              and p.detector == point.detector and p.run_index == point.run_index),
             key=lambda p: p.timestamp,
@@ -598,7 +921,7 @@ class AppState:
         next question the analyst is asked is better than the last.
         """
         prop = propagate_labels(
-            self.points,
+            self._live(),
             examples=self.memory.labeled_examples() if self.memory is not None else None,
         )
         self.queue = [p for p in self.queue if not p.is_labeled]

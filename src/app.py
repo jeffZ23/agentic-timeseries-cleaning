@@ -15,12 +15,16 @@ from webapp.state import STATE
 # Sonnet matched Opus on the Logan River test at half the cost.
 MODELS = {"off": None, "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5"}
 RULE_TIMEOUT_SECONDS = 120
+SEGMENTS = {"quarter": "Q", "month": "M", "whole": ""}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data", default="data_hydro", help="dataset directory")
-    ap.add_argument("--knowledge", default="knowledge_hydro", help="memory directory")
+    ap.add_argument("--knowledge", default=None,
+                    help="memory directory (default: the upload's own, else knowledge_hydro)")
+    ap.add_argument("--segments", choices=sorted(SEGMENTS), default="quarter",
+                    help="review the record in time order, one segment after another (changeable on the review page)")
     ap.add_argument("--reviewer", default="analyst", help="name recorded against decisions")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
@@ -35,8 +39,10 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    STATE.data_dir = Path(args.data)
-    STATE.knowledge_dir = Path(args.knowledge)
+    uploaded = (Path(args.data) / "original.csv").exists()
+    default_memory = Path(args.data) / "knowledge" if uploaded else Path("knowledge_hydro")
+    STATE.use_dataset(Path(args.data), Path(args.knowledge) if args.knowledge else default_memory)
+    STATE.walk = SEGMENTS[args.segments]
     STATE.reviewer = args.reviewer
     STATE.batch_size = args.batch_size
     if args.checks:

@@ -55,7 +55,7 @@ Four numbered steps, in plain language for an analyst who is not a programmer:
 
 | Step | What it shows |
 |---|---|
-| **1 · The data** | Which stations, what they measure, how complete the record is, and every station's whole record of one measurement with faulty hours in red: what the technician fixed (when there is an answer key) or what the checks flag |
+| **1 · The data** | Upload a CSV, and see or change the training/validation split. Which stations, what they measure, how complete the record is, and every station's whole record of one measurement with faulty hours in red: what the technician fixed (when there is an answer key) or what the checks flag |
 | **2 · Find problems** | The rules each check flags by and the confidence each flag starts with, before anyone answers; then runs the checks and reports what each found. Nothing is changed yet |
 | **3 · Review findings** | Each finished batch updates the rest of the timeline by itself (below). One reading at a time: a one-line reason it was flagged (full detail on request) and a chart to zoom from close-up to three weeks and read exact values. Answer for the reading, for its whole flagged stretch, or drag across the chart to mark just the faulty part. Batches of 10-100 questions |
 | **4 · What it learned** | Every decision and who made it, how each check was retuned, and the rules |
@@ -66,9 +66,38 @@ with everything learned. A summary says what changed: readings settled, flags
 that flipped from leaning error to leaning fine or back, flags no longer raised.
 It gives examples to spot-check (*That's wrong* counts as an answer) and lets
 you turn off any rule. The next questions avoid readings much like ones already
-answered. *By quarter* or *By month* asks about one period at a time, oldest
-first; an update still re-scores the whole loaded record, so open flags in
-earlier periods can change too.
+answered.
+
+**Reviewed in time order.** By default a batch asks about one quarter, oldest
+first, then the review moves to the next (`--segments month` or `whole`, or the
+buttons in step 3). An update only changes later quarters: reviewed quarters
+stay exactly as they were, and that survives a restart (`segments.json` and
+`reviewed_points.json.gz` in the memory folder). Turning off a rule does not
+reach back into them either, and gauge-drift findings are still re-checked over
+the whole record. *Whole timeline* re-scores everything on each update.
+
+**A fair measure of learning.** Each quarter is scored the moment it comes up,
+before anyone has answered about it, next to the same quarter with no memory.
+Rows are marked when memory already held answers from that quarter or later.
+
+**Upload your own data.** *Upload a CSV* in step 1 takes long files (one reading
+per row) or wide ones (one column per measurement or station). Columns are
+guessed from their names and can be corrected; a label column, if there is one,
+becomes an answer key. Data must be hourly or finer. An upload gets its own
+`uploads/<name>/` folder and an empty memory, with no physical limits and no
+checks from another river; common logger error codes are still caught. To come
+back to one: `python src/app.py --data uploads/<name>`.
+
+**Training and validation.** The split is chronological, never shuffled, in whole
+quarters, and can be changed in step 1. Two years or more: the last 4 quarters
+are held out, so every season is on both sides. Shorter: about the last quarter
+of the record, with a warning about the seasons it misses. Under 3 full quarters:
+nothing is held out. Questions only come from training, and the holdout is not
+loaded until *Validate* in step 3, which is read-only for memory and compares the
+checks alone with what was learned. Without an answer key it can show how the
+workload changed, not whether the decisions are right. Repeat runs are counted,
+and answers from inside the holdout are reported. A Logan River `learn` folder
+uses its `validation` folder instead.
 
 **Demo with the answer key.** On data that ships the technician's answer key
 (the Logan River splits), step 3 adds a demo panel: *Answer this batch from the
@@ -113,6 +142,30 @@ ranges are over four LLM development runs (three Opus 5.5, one Sonnet 5.5).
   false alarms, at the cost of recall (0.11 to 0.07). Rules and extra checks
   are station-specific.
 - `python src/experiment_checks.py --tag sonnet --full-system opus-v2 opus-v2-r2 opus-v2-r3 sonnet-v2`
+
+### Reviewing quarter by quarter, then validating
+
+Logan River 2014-17, fresh memory, the 25 extra checks, no rules written:
+16 batches of up to 30 questions answered from the technician's record, 461
+answers in all. The reasons are templated technician text, so expert reasoning
+is still untested.
+
+Each quarter from 2014Q2 on, scored before any answer about it, summed:
+false alarms **13,141 without memory, 4,332 with (-67%)**.
+
+Validation on 2018, held out throughout:
+
+| | Checks alone | With 461 answers |
+|---|---:|---:|
+| Precision | 0.38 | **0.79** |
+| Recall | 0.17 | 0.13 |
+| F1 | 0.235 | 0.225 |
+| False alarms | 3,856 | **474** |
+| Left for review | 6,080 | **3,454** |
+
+The gain is fewer false alarms and less to review, at a cost in faults caught; F1
+does not improve. Some quarters paid heavily for it: 2016Q2 recall fell from 27.5%
+to 0.7%, and 2016Q3 from 42.8% to 19.7%.
 
 ### Updating the timeline after each batch
 
