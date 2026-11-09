@@ -60,27 +60,58 @@ function show(view) {
   $$('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + view));
   $$('nav.steps button').forEach(b =>
     b.setAttribute('aria-current', String(b.dataset.view === view)));
+  $('#review-menu')?.removeAttribute('open');
+  window.scrollTo(0, 0);
   if (view === 'overview') loadOverview();
   if (view === 'run')      loadCriteria();
   if (view === 'review')   loadQueue();
+  if (view === 'validate') loadValidate();
   if (view === 'memory')   loadMemory();
+  refreshNav();
 }
+window.show = show;
 $$('nav.steps button').forEach(b => b.onclick = () => show(b.dataset.view));
 
-/* ---------- 1. overview ---------- */
+/* The rail says where everything stands, so the next step is never a guess. */
+async function refreshNav(s) {
+  s = s || await api('/api/status');
+  applyStatus(s);
+  const u = s.update || {}, sum = s.summary || {}, a = s.answers || {};
+  const answered = (a.you || 0) + (a.record || 0) + (a.memory || 0);
+  $('#nav-run').textContent = s.status === 'running' ? (s.message || 'Working…')
+    : sum.n_points ? `${sum.n_points.toLocaleString()} flags` : 'Not run yet';
+  $('#nav-review').textContent = !sum.n_points ? ''
+    : u.walk ? (u.period ? `${u.period} · ${u.answers_since} of ${s.batch_size}` : 'All periods done')
+             : `${u.answers_since} of ${s.batch_size}`;
+  $('#nav-memory').textContent = answered ? `${answered.toLocaleString()} answer${answered === 1 ? '' : 's'}` : '';
+  $('[data-view=run]').classList.toggle('done', !!sum.n_points);
+  $('[data-view=review]').classList.toggle('done', !!sum.n_points && !!u.walk && !u.period);
+  $('#busy-bar').hidden = s.status !== 'running';
+  return s;
+}
+
+function setTheme(t) {
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem('theme', t); } catch (e) {}
+}
+try { const t = localStorage.getItem('theme'); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+$('#theme-toggle').onclick = () => {
+  const dark = getComputedStyle(document.documentElement).colorScheme.includes('dark');
+  setTheme(dark ? 'light' : 'dark');
+  if (current === 'validate') loadValidate();
+};
+
+/* ---------- 1. data ---------- */
 async function loadOverview() {
   const d = await api('/api/overview');
   if (!d.loaded) {
-    $('#ov-source').innerHTML =
-      `<span class="notice err">${d.error || 'No dataset found.'}</span>`;
+    $('#ov-source').innerHTML = `<span class="notice err">${esc(d.error || 'No dataset found.')}</span>`;
     return;
   }
-  $('#dataset-chip').textContent = d.river || 'dataset';
-  $('#ov-source').textContent =
-    `${d.source}${d.river ? ' — ' + d.river : ''}. ` +
-    `${d.period[0]} to ${d.period[1]}.` +
-    (d.ground_truth ? ' It includes the technician\'s own decisions, which the demo in step 3 can answer with.'
-                    : ' These are real observations, so there is no answer key — your judgement is the reference.');
+  const name = d.river || 'Your data';
+  $('#ov-title').textContent = name;
+  $('#dataset-chip').textContent = name;
+  $('#ov-source').textContent = `${d.source}. ${d.ground_truth ? 'Includes an answer key.' : 'No answer key: your judgement is the reference.'}`;
 
   const totalMissing = d.variables.reduce((a, v) => a + v.missing * v.n, 0) /
                        Math.max(1, d.variables.reduce((a, v) => a + v.n, 0));
@@ -88,56 +119,119 @@ async function loadOverview() {
     tile('Readings', d.n_rows.toLocaleString()),
     tile('Stations', d.gauges.length),
     tile('Measurements', d.variables.length),
-    tile('Missing readings', pct(totalMissing), 'gaps in the record')
+    tile('Missing', pct(totalMissing)),
   ].join('');
+  $('#nav-overview').textContent = `${d.period[0].slice(0, 4)}–${d.period[1].slice(0, 4)}`;
   loadTimeline();
-  loadSplit();
+  loadSplit(d);
 
   $('#ov-gauges tbody').innerHTML = d.gauges.map(g => `
-    <tr><td><strong>${g.name}</strong><div class="small muted">${g.sensor_id}</div></td>
-    <td>${g.position || '—'}</td>
-    <td class="small">${g.variables.map(niceVar).join(', ')}</td>
+    <tr><td><strong>${esc(g.name)}</strong></td>
+    <td>${esc(g.position) || '—'}</td>
+    <td class="small">${g.variables.map(niceVar).map(esc).join(', ')}</td>
     <td class="num">${pct(g.coverage)}</td></tr>`).join('');
 
   $('#ov-vars tbody').innerHTML = d.variables.map(v => `
-    <tr><td>${niceVar(v.variable)} <span class="muted small">${unit(v.variable)}</span></td>
+    <tr><td>${esc(niceVar(v.variable))} <span class="muted small">${unit(v.variable)}</span></td>
     <td class="num">${v.n.toLocaleString()}</td><td class="num">${pct(v.missing)}</td>
     <td class="num">${fmt(v.min, 2)}</td><td class="num">${fmt(v.max, 2)}</td></tr>`).join('');
 }
+
 /* ---------- training and validation ----------
    Chronological: the holdout comes after what is learned from, as new data will.
-   Questions only come from training; the holdout is untouched until validation. */
+   The boundary is dragged along whole quarters. Questions only come from
+   training; the holdout is untouched until validation. */
 const day = t => t ? t.slice(0, 10) : '';
+const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const asDate = t => { const [y, m, dd] = day(t).split('-').map(Number); return new Date(y, m - 1, dd); };
 
-function splitBar(start, cut, end) {
-  const a = new Date(start), b = new Date(end), c = new Date(cut);
-  const share = cut && b > a ? Math.max(5, Math.min(95, (c - a) / (b - a) * 100)) : 100;
-  return `<div class="split-bar" role="img" aria-label="Training from ${day(start)}${cut ? `, validation from ${day(cut)}` : ''}">
-    <div class="split-train" style="width:${share}%">Training: you label this</div>
-    ${cut ? `<div class="split-val" style="width:${100 - share}%">Validation: held out</div>` : ''}
-  </div><div class="split-dates small muted"><span>${day(start)}</span>${cut ? `<span>${day(cut)}</span>` : ''}<span>${day(end)}</span></div>`;
+function quarterStarts(start, end) {
+  const a = asDate(start), b = asDate(end), out = [];
+  const c = new Date(a.getFullYear(), a.getMonth() - a.getMonth() % 3 + 3, 1);
+  while (c < b) { out.push(iso(c)); c.setMonth(c.getMonth() + 3); }
+  return out;
+}
+
+const countQuarters = (a, b) => Math.max(1, Math.round((asDate(b) - asDate(a)) / (91.31 * 864e5)));
+
+/* Draws the bar in `box` and calls onChange(cut) with the date training stops,
+   or null when nothing is held out. */
+function splitSlider(box, {start, end, cut, separate, onChange}) {
+  const stops = quarterStarts(start, end);
+  if (cut && !stops.includes(day(cut))) { stops.push(day(cut)); stops.sort(); }
+  const last = stops.length;             // the far end: hold out nothing
+  let i = cut ? stops.indexOf(day(cut)) : last;
+  const span = asDate(end) - asDate(start);
+  const at = k => k >= last || span <= 0 ? 100 : (asDate(stops[k]) - asDate(start)) / span * 100;
+  const fixed = separate || !stops.length;
+  const label = () => {
+    const c = i < last ? stops[i] : null;
+    const train = c ? countQuarters(start, c) : countQuarters(start, end);
+    return {c, train, val: c ? countQuarters(c, end) : 0};
+  };
+  box.innerHTML = `<div class="split-bar ${fixed ? '' : 'can-drag'}">
+      <div class="split-part split-train"></div><div class="split-part split-val"></div>
+      ${fixed ? '' : '<div class="split-handle" role="slider" tabindex="0" aria-label="Where training ends"></div>'}
+    </div><div class="split-dates"><span>${day(start)}</span><span class="split-cut"></span><span>${day(end)}</span></div>`;
+  const bar = box.querySelector('.split-bar'), train = box.querySelector('.split-train');
+  const val = box.querySelector('.split-val'), handle = box.querySelector('.split-handle');
+  const draw = () => {
+    const {c, train: t, val: v} = label(), x = at(i);
+    train.style.width = x + '%';
+    train.innerHTML = `<b>Training</b><span>${t} quarter${t === 1 ? '' : 's'}, you label these</span>`;
+    val.style.display = c ? '' : 'none';
+    val.innerHTML = c ? `<b>Validation</b><span>${v} quarter${v === 1 ? '' : 's'}, held out</span>` : '';
+    box.querySelector('.split-cut').textContent = c || '';
+    if (handle) {
+      handle.style.left = x + '%';
+      handle.setAttribute('aria-valuetext', c ? `Training ends ${c}, ${v} quarters held out` : 'Nothing held out');
+      handle.setAttribute('aria-valuenow', i); handle.setAttribute('aria-valuemin', 1); handle.setAttribute('aria-valuemax', last);
+    }
+  };
+  draw();
+  if (fixed) return;
+  const move = k => {
+    k = Math.max(0, Math.min(last, k));
+    if (k === i) return;
+    i = k; draw(); onChange(label().c);
+  };
+  const nearest = clientX => {
+    const r = bar.getBoundingClientRect(), x = (clientX - r.left) / r.width * 100;
+    let best = 0, gap = Infinity;
+    for (let k = 0; k <= last; k++) { const g = Math.abs(at(k) - x); if (g < gap) { gap = g; best = k; } }
+    return best;
+  };
+  bar.addEventListener('pointerdown', e => { bar.setPointerCapture(e.pointerId); bar._drag = true; move(nearest(e.clientX)); });
+  bar.addEventListener('pointermove', e => { if (bar._drag) move(nearest(e.clientX)); });
+  bar.addEventListener('pointerup', () => { bar._drag = false; });
+  handle.addEventListener('keydown', e => {
+    if (e.key === 'ArrowLeft') { move(i - 1); e.preventDefault(); }
+    if (e.key === 'ArrowRight') { move(i + 1); e.preventDefault(); }
+  });
 }
 
 const noteList = (reasons, warnings) =>
   (reasons || []).map(r => `<p class="small muted">${esc(r)}</p>`).join('') +
   (warnings || []).map(w => `<div class="notice warn">${esc(w)}</div>`).join('');
 
-async function loadSplit() {
-  const [s, o] = await Promise.all([api('/api/split'), api('/api/overview')]);
-  const v = s.validation;
-  const end = o.period?.[1];
-  const from = s.train_start || o.period?.[0];
-  $('#split').innerHTML = (v && !v.separate ? splitBar(from, v.start, end) : splitBar(from, null, s.train_end || end)) +
-    (v?.separate ? `<p class="small muted">Validation data: <code>${esc(v.source)}</code>, kept in its own folder.</p>` : '') +
-    noteList(s.reasons, s.warnings) +
-    `<div class="row split-form">
-      <label class="small">Training from <input type="date" id="split-start" value="${day(from)}"></label>
-      <label class="small">up to <input type="date" id="split-end" value="${day(s.train_end)}"></label>
-      <button class="action small-btn" id="split-apply">Apply</button>
-      <span class="small muted">${v?.separate ? '' : 'Whatever follows training is held out. Leave “up to” empty to hold out nothing. '}Changing this restarts the quarters; answers stay in memory.</span>
-    </div>`;
-  $('#split-apply').onclick = async () => {
-    const r = await post('/api/split', {train_start: $('#split-start').value || null, train_end: $('#split-end').value || null});
+async function loadSplit(o) {
+  const s = await api('/api/split'), v = s.validation;
+  const from = s.train_start || o.period[0], end = v?.separate ? (s.train_end || o.period[1]) : o.period[1];
+  const original = v && !v.separate ? v.start : (s.train_end || null);
+  $('#split').innerHTML = `<div id="split-slider"></div>
+    <div class="split-notes">${v?.separate ? `<p class="small muted">Validation lives in its own folder: <code>${esc(v.source)}</code></p>` : ''}
+    ${noteList(s.reasons, s.warnings)}</div>
+    <div class="split-apply" id="split-apply" hidden>
+      <button class="action primary small-btn" id="split-go">Apply</button>
+      <span>Restarts the quarters. Answers stay in memory.</span></div>`;
+  $('#split-panel .panel-head span').style.display = v?.separate ? 'none' : '';
+  let chosen = original;
+  splitSlider($('#split-slider'), {start: from, end, cut: original, separate: v?.separate, onChange: c => {
+    chosen = c;
+    $('#split-apply').hidden = day(c) === day(original);
+  }});
+  $('#split-go').onclick = async () => {
+    const r = await post('/api/split', {train_start: from, train_end: chosen});
     if (!r.ok) { flash('Not changed: ' + (r.error || 'unknown error')); return; }
     location.reload();
   };
@@ -147,36 +241,50 @@ async function loadSplit() {
 const UP = {};
 
 $('#upload-btn').onclick = () => $('#upload-file').click();
-$('#upload-file').onchange = async e => {
-  const file = e.target.files[0];
-  if (!file) return;
-  $('#upload-flow').innerHTML = `<div class="upload-box muted small">Reading ${esc(file.name)}…</div>`;
+$('#upload-file').onchange = e => { if (e.target.files[0]) sendUpload(e.target.files[0]); e.target.value = ''; };
+
+let dragDepth = 0;
+const hasFile = e => [...(e.dataTransfer?.types || [])].includes('Files');
+addEventListener('dragenter', e => { if (hasFile(e)) { dragDepth++; $('#drop-veil').hidden = false; e.preventDefault(); } });
+addEventListener('dragover', e => { if (hasFile(e)) e.preventDefault(); });
+addEventListener('dragleave', e => { if (hasFile(e) && --dragDepth <= 0) { dragDepth = 0; $('#drop-veil').hidden = true; } });
+addEventListener('drop', e => {
+  if (!hasFile(e)) return;
+  e.preventDefault(); dragDepth = 0; $('#drop-veil').hidden = true;
+  if (e.dataTransfer.files[0]) sendUpload(e.dataTransfer.files[0]);
+});
+
+async function sendUpload(file) {
+  const dlg = $('#upload-dialog');
+  $('#upload-flow').innerHTML = `<div class="empty"><div class="spinner"></div>Reading ${esc(file.name)}…</div>`;
+  if (!dlg.open) dlg.showModal();
   const d = await api('/api/upload?name=' + encodeURIComponent(file.name),
                       {method: 'POST', headers: {'Content-Type': 'text/csv'}, body: file});
-  e.target.value = '';
   if (!d.columns?.length) {
-    $('#upload-flow').innerHTML = `<div class="notice err">${esc(d.error || 'This file could not be read.')}</div>`;
+    $('#upload-flow').innerHTML = `<div class="upload-box"><h2>${esc(file.name)}</h2><div class="notice err">${esc(d.error || 'This file could not be read.')}</div></div>`;
     return;
   }
   Object.assign(UP, {id: d.id, name: d.name});
   renderUpload(d);
-};
+}
 
 function renderUpload(d) {
   UP.mapping = d.mapping;
   const m = d.mapping, s = d.split;
-  const pick = (role, label, optional) => `<label class="small">${label}
+  UP.cut = s?.train_end || null;
+  const pick = (role, label, optional) => `<label>${label}
     <select data-role="${role}"><option value="">${optional}</option>
     ${d.columns.map(c => `<option value="${esc(c)}" ${c === m[role] ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>`;
   const wide = !m.value;
-  const box = `<div class="upload-box">
-    <h3>${esc(UP.name)}: how it reads</h3>
-    <div class="row upload-map">
+  const llm = $('#version-chip').classList.contains('llm');
+  $('#upload-flow').innerHTML = `<div class="upload-box">
+    <h2>${esc(UP.name)}</h2>
+    <div class="upload-map">
       ${pick('timestamp', 'Date and time', 'Choose…')}
       ${pick('site', 'Station', 'One station')}
       ${pick('value', 'Reading', 'Each numeric column')}
       ${wide ? '' : pick('variable', 'Measurement', 'One measurement')}
-      ${wide ? `<label class="small">Those columns are
+      ${wide ? `<label>Those columns are
         <select data-role="columns_are">
           <option value="measurements" ${m.columns_are !== 'stations' ? 'selected' : ''}>Measurements</option>
           <option value="stations" ${m.columns_are === 'stations' ? 'selected' : ''}>Stations</option>
@@ -186,24 +294,24 @@ function renderUpload(d) {
     <div class="table-wrap"><table class="upload-preview"><thead><tr>${d.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead>
       <tbody>${(d.preview || []).map(r => `<tr>${r.map(x => `<td>${esc(x)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
     ${d.error ? `<div class="notice err">${esc(d.error)}</div>` : ''}
-    ${s ? `<p class="small">${(d.n_readings || 0).toLocaleString()} readings from ${d.period[0]} to ${d.period[1]}:
-        ${d.n_stations} station${d.n_stations === 1 ? '' : 's'} (${d.stations.map(esc).join(', ')}${d.n_stations > 20 ? ', …' : ''}),
-        ${d.n_measurements} measurement${d.n_measurements === 1 ? '' : 's'} (${d.measurements.map(esc).join(', ')}${d.n_measurements > 20 ? ', …' : ''}).
-        ${d.has_labels ? 'The answer key lets this dataset be scored.' : 'No answer key, so validation can compare flags but cannot score them.'}</p>
+    ${s ? `<div class="tiles flat">
+        ${tile('Readings', (d.n_readings || 0).toLocaleString(), `${d.period[0]} to ${d.period[1]}`)}
+        ${tile('Stations', d.n_stations, d.stations.slice(0, 4).map(esc).join(', ') + (d.n_stations > 4 ? ', …' : ''))}
+        ${tile('Measurements', d.n_measurements, d.measurements.slice(0, 4).map(esc).join(', ') + (d.n_measurements > 4 ? ', …' : ''))}
+        ${tile('Answer key', d.has_labels ? 'Yes' : 'No', d.has_labels ? 'can be scored' : 'validation compares flags only')}
+      </div>
       ${noteList(d.notes)}
-      ${d.n_stations === 1 ? '<div class="notice warn">With one station, no reading can be compared against its neighbours, so jumps and stuck readings rest on its own history.</div>' : ''}
-      <h3>Proposed split</h3>
-      ${s.train_start ? splitBar(s.train_start, s.val_start, d.period[1]) : ''}
-      ${noteList(s.reasons, s.warnings)}
-      <div class="row split-form">
-        <label class="small">Training up to <input type="date" id="up-end" value="${day(s.train_end)}"></label>
-        <button class="action primary" id="up-use" ${d.ok ? '' : 'disabled'}>Use this data</button>
-        <span class="small muted">Starts with an empty memory: rules and checks from other rivers do not carry over.
-        There are no physical limits for these measurements, only common logger error codes.
-        ${$('#version-chip').classList.contains('llm') ? 'Rule-writing is on, so answered readings and reasons are sent to Claude.' : 'Rule-writing is off, so nothing leaves this machine.'}</span>
+      ${d.n_stations === 1 ? '<div class="notice warn">One station means no neighbours to compare with, so flags rest on its own history.</div>' : ''}
+      <h3>Proposed split <span class="muted">(drag to change)</span></h3>
+      <div id="up-slider"></div>
+      <div class="split-notes">${noteList(s.reasons, s.warnings)}</div>
+      <div class="upload-foot">
+        <p>Starts with an empty memory. No physical limits are assumed, only common logger error codes.
+          ${llm ? 'Rule-writing is on, so answered readings and reasons go to Claude.' : 'Nothing leaves this machine.'}</p>
+        <button class="action primary" id="up-use" ${d.ok ? '' : 'disabled'}>Use this data <span aria-hidden="true">→</span></button>
       </div>` : ''}
   </div>`;
-  $('#upload-flow').innerHTML = box;
+  if (s?.train_start) splitSlider($('#up-slider'), {start: s.train_start, end: d.period[1], cut: s.val_start, onChange: c => { UP.cut = c; }});
   $$('#upload-flow select').forEach(sel => sel.onchange = async () => {
     const mapping = {...UP.mapping, [sel.dataset.role]: sel.value || null};
     renderUpload(await post('/api/dataset/inspect', {id: UP.id, mapping}));
@@ -212,7 +320,7 @@ function renderUpload(d) {
   if (use) use.onclick = async () => {
     use.disabled = true;
     use.textContent = 'Preparing…';
-    const r = await post('/api/dataset/use', {id: UP.id, mapping: UP.mapping, train_end: $('#up-end').value || null});
+    const r = await post('/api/dataset/use', {id: UP.id, mapping: UP.mapping, train_end: UP.cut ? day(UP.cut) : null});
     if (!r.ok) { flash('Not used: ' + (r.error || 'unknown error')); use.disabled = false; use.textContent = 'Use this data'; return; }
     location.reload();
   };
@@ -234,17 +342,15 @@ async function loadTimeline() {
        title="${tip || ''}" onclick="${fn}('${k}')">${label}</button>`).join('')}</span>`;
   $('#tl-controls').innerHTML =
     seg(d.variables.map(x => [x, niceVar(x).replace(' (cloudiness)', '')]), d.variable, 'tlVariable') +
-    seg([['record', 'What the technician fixed', d.sources.record, 'The answer key: hours the technician marked as faulty'],
-         ['checks', 'What the checks flag', d.sources.checks, d.sources.checks ? 'Hours the checks flagged in the latest run' : 'Run the checks in step 2 first']],
+    seg([['record', 'Answer key', d.sources.record, 'Hours the technician marked as faulty'],
+         ['checks', 'Checks', d.sources.checks, d.sources.checks ? 'Hours the checks flagged in the latest scan' : 'Run the scan in step 2 first']],
         d.marks, 'tlMarks');
   const marked = d.stations.reduce((a, s) => a + s.n_marked, 0);
   const hours = d.stations.reduce((a, s) => a + s.n_hours, 0);
-  $('#tl-note').innerHTML = `${niceVar(d.variable)}, ${d.t0.slice(0, 10)} to ${d.t1.slice(0, 10)}. ` +
-    `<span class="key-red">Red</span>: ${marked.toLocaleString()} hours ` +
-    (d.marks === 'record' ? 'the technician marked as faulty in their record'
-                          : 'the checks flagged in the latest run (how: step 2)') +
-    ` — ${pct(marked / Math.max(1, hours))} of readings. Hover to read dates and values.` +
-    (d.holdout ? ` The shaded part is held out for validation, so its marks stay hidden.` : '');
+  $('#tl-note').innerHTML = `<span class="key-red">Red</span>: ${marked.toLocaleString()} hours ` +
+    (d.marks === 'record' ? 'the technician marked as faulty' : 'the checks flagged') +
+    ` (${pct(marked / Math.max(1, hours))}).` +
+    (d.holdout ? ` Shaded: held out for validation, marks hidden.` : '');
   $('#tl-charts').innerHTML = d.stations.map((s, i) => tlChart(s, d, i)).join('') + tlAxis(d);
   $$('svg.tl').forEach(tlHover);
 }
@@ -264,7 +370,7 @@ function tlChart(s, d, k) {
   const w = Math.max(1.4, (TLW - TLP * 2) / n + 0.3);
   const cols = (arr, minH) => arr.map(([a, b], i) => {
     if (a === null) return '';
-    const y1 = Y(b), y2 = Math.max(Y(a), y1 + minH);
+    const y1 = Math.max(TLTOP, Y(b)), y2 = Math.min(TLAX, Math.max(Y(a), y1 + minH));
     return `M${tlX(i, n).toFixed(1)} ${y1.toFixed(1)}V${y2.toFixed(1)}`;
   }).join('');
   const rug = s.rug.map((c, i) => c ? `M${tlX(i, n).toFixed(1)} ${TLAX + 3}v5` : '').join('');
@@ -273,7 +379,7 @@ function tlChart(s, d, k) {
       aria-label="${s.name}: whole record of ${niceVar(d.variable)}, ${s.n_marked} hours marked in red">
     <text x="${TLP}" y="12" font-size="12" font-weight="600" fill="var(--text-primary)">${s.name}</text>
     <text x="${TLW - TLP}" y="12" font-size="11" text-anchor="end" fill="var(--text-secondary)">${
-      s.n_marked.toLocaleString()} hours red (${pct(s.n_marked / Math.max(1, s.n_hours))}) · ${fmt(s.lo, 1)}–${fmt(s.hi, 1)} ${u}</text>
+      s.n_marked.toLocaleString()} hours red · ${fmt(s.lo, 1)}–${fmt(s.hi, 1)} ${u}</text>
     ${d.holdout ? (x => `<rect x="${x.toFixed(1)}" y="${TLTOP}" width="${(TLW - TLP - x).toFixed(1)}" height="${TLAX - TLTOP}" fill="var(--text-secondary)" opacity=".12"/>`)(tlTime(d.holdout, d)) : ''}
     <line x1="${TLP}" y1="${TLAX}" x2="${TLW - TLP}" y2="${TLAX}" stroke="var(--line-strong)"/>
     <path d="${cols(s.env, 0.8)}" stroke="var(--series-1)" stroke-width="${w.toFixed(2)}" opacity=".8"/>
@@ -339,9 +445,8 @@ async function loadCriteria() {
   $('#criteria').innerHTML = `<div class="table-wrap"><table>
     <thead><tr><th>Check</th><th>Flags a reading when</th><th>Starting confidence it is an error</th></tr></thead>
     <tbody>${rows.map(r => `<tr><td class="nowrap"><strong>${r[0]}</strong></td><td>${r[1]}</td><td>${r[2]}</td></tr>`).join('')}</tbody></table></div>
-    <p class="small muted" style="margin-top:10px">At ${Math.round(c.auto_confirm * 100)}% or more a flag is treated as an error without asking;
-    at ${Math.round(c.auto_dismiss * 100)}% or less it is dismissed; everything in between waits for review in step 3.
-    Your answers then make checks stricter where people keep turning them down, and move these confidences.</p>`;
+    <p class="small muted" style="margin-top:10px">${Math.round(c.auto_confirm * 100)}% or more: treated as an error without asking.
+    ${Math.round(c.auto_dismiss * 100)}% or less: dismissed. In between: waits for your review.</p>`;
   $('#criteria').dataset.done = '1';
 }
 
@@ -349,7 +454,7 @@ const tile = (label, value, sub) =>
   `<div class="tile"><div class="label">${label}</div><div class="value">${value}</div>` +
   (sub ? `<div class="sub">${sub}</div>` : '') + `</div>`;
 
-/* ---------- 2. run ---------- */
+/* ---------- 2. scan ---------- */
 $('#btn-run').onclick = async () => {
   $('#btn-run').disabled = true;
   $('#run-error').innerHTML = '';
@@ -358,35 +463,27 @@ $('#btn-run').onclick = async () => {
 };
 
 async function poll() {
-  const s = await api('/api/status');
-  applyStatus(s);
-  $('#run-status').textContent = s.message || s.status;
-  $('#dataset-chip').textContent = s.dataset;
-
+  const s = await refreshNav();
+  $('#run-status').textContent = s.status === 'running' ? (s.message || 'Working…') + '…' : s.status === 'ready' ? `Done. ${s.n_queue} questions ready.` : 'Not started.';
   renderStages(s);
   if (s.status === 'error') {
-    $('#run-error').innerHTML = `<div class="notice err">${s.error}</div>`;
+    $('#run-error').innerHTML = `<div class="notice err">${esc(s.error)}</div>`;
     $('#btn-run').disabled = false;
     return;
   }
   if (s.status === 'ready') {
-    $('#btn-run').disabled = false;
-    $('#btn-run').textContent = 'Run the checks again';
     showFindings(s);
-    markDone();
     if (current === 'review') loadQueue();
     return;
   }
   setTimeout(poll, 700);
 }
 
-/* Rendered both while running and on reload, so revisiting the page after a
-   completed run still shows what each check actually did. */
 function renderStages(s) {
   if (!s.stages?.length) return;
   $('#stage-panel').style.display = '';
   $('#stages').innerHTML = s.stages.map(st => `
-    <div class="stage"><div class="mark">\u2713</div>
+    <div class="stage"><div class="mark">✓</div>
     <div><div>${st.label}</div>
     <div class="detail">${describeStage(st)}</div></div></div>`).join('');
 }
@@ -396,208 +493,226 @@ function describeStage(st) {
   const bits = [];
   if (x.timestamps_snapped)        bits.push(`${x.timestamps_snapped.toLocaleString()} timestamps aligned`);
   if (x.duplicate_keys_collapsed)  bits.push(`${x.duplicate_keys_collapsed.toLocaleString()} duplicates merged`);
-  if (x.sentinels_found)           bits.push(`${x.sentinels_found.toLocaleString()} error codes found`);
-  if (x.out_of_range_found)        bits.push(`${x.out_of_range_found.toLocaleString()} impossible values found`);
+  if (x.sentinels_found)           bits.push(`${x.sentinels_found.toLocaleString()} error codes`);
+  if (x.out_of_range_found)        bits.push(`${x.out_of_range_found.toLocaleString()} impossible values`);
   if (x.flatline_points)           bits.push(`${x.flatline_points.toLocaleString()} stuck readings`);
-  if (x.series_resolution_scaled)  bits.push(`${x.series_resolution_scaled} sensors auto-calibrated for how finely they report`);
+  if (x.series_resolution_scaled)  bits.push(`${x.series_resolution_scaled} sensors auto-calibrated`);
   if (x.spikes_confirmed)          bits.push(`${x.spikes_confirmed.toLocaleString()} sudden jumps`);
   if (x.episode_points_spared)     bits.push(`${x.episode_points_spared.toLocaleString()} kept as real river events`);
   if (x.series_corrected)          bits.push(`${x.series_corrected} gauges adjusted for drift`);
-  if (x.series_adjusted_by_memory) bits.push(`${x.series_adjusted_by_memory} using thresholds learned from your team`);
-  if (x.checks)                    bits.push(`${x.flagged.toLocaleString()} readings flagged by ${x.checks} extra checks`);
+  if (x.series_adjusted_by_memory) bits.push(`${x.series_adjusted_by_memory} using learned thresholds`);
+  if (x.checks)                    bits.push(`${x.flagged.toLocaleString()} readings from ${x.checks} extra checks`);
   return bits.join(' · ') || 'no issues found';
 }
 
 function showFindings(s) {
-  const sum = s.summary || {};
-  const byDet = sum.by_detector || {};
+  const sum = s.summary || {}, by = sum.by_verdict || {};
+  const rows = Object.entries(sum.by_detector || {}).sort((a, b) => b[1] - a[1]);
+  const top = Math.max(1, ...rows.map(r => r[1]));
   $('#findings-panel').style.display = '';
+  $('#btn-run').textContent = 'Scan again';
+  $('#btn-run').className = 'action';
+  $('#btn-run').disabled = false;
+  $('#btn-to-review').style.display = '';
   $('#find-tiles').innerHTML = [
-    tile('Readings to review', (sum.n_points || 0).toLocaleString()),
-    tile('Gauge-level checks', s.n_adjustments || 0, 'drift, reviewed once each'),
-    tile('Already settled', (sum.n_labeled || 0).toLocaleString(), 'from previous decisions'),
-    ...Object.entries(byDet).map(([k, v]) => tile(CHECK[k] || k, v.toLocaleString()))
+    tile('Flags', (sum.n_points || 0).toLocaleString()),
+    tile('Need review', (by.dubious || 0).toLocaleString(), 'the system is unsure'),
+    tile('Clear errors', (by.definite || 0).toLocaleString(), 'not asked about'),
+    tile('Already answered', (sum.n_labeled || 0).toLocaleString(), 'from memory'),
   ].join('');
-  $('#find-note').textContent =
-    `Nothing has been changed. Go to step 3 to review the ${s.n_queue} readings ` +
-    `where your judgement would help most.`;
-}
-function markDone() {
-  $$('nav.steps button').forEach(b => {
-    if (b.dataset.view === 'run') b.classList.add('done');
-  });
+  $('#find-bars').innerHTML = `<div class="bars">${rows.map(([k, v]) => `<div class="hbar">
+      <span>${CHECK[k] || k}</span>
+      <div class="track"><div class="fill" style="width:${(v / top * 100).toFixed(1)}%"></div></div>
+      <span class="n">${v.toLocaleString()}</span></div>`).join('')}</div>`;
 }
 
-/* ---------- 3. review ---------- */
+/* ---------- 3. review ----------
+   One question at a time. The next card shows at once and answers save behind
+   it, so a run of decisions never waits on the server. */
+const REV = {points: [], shown: null, pending: new Set(), seq: 0, status: null};
+
 async function loadQueue() {
-  const [d, st] = await Promise.all([api('/api/queue?limit=8'), api('/api/status')]);
-  const a = st.answers || {};
-  $('#rev-tiles').innerHTML = [
-    tile('Waiting for you', d.total_open),
-    tile('Answered by you', a.you || 0),
-    ...(st.demo?.answer_key ? [tile('Answered from the record', a.record || 0, 'the technician\'s decisions')] : []),
-    tile('Covered by stretch answers', a.stretch || 0),
-    tile('Settled by memory', a.memory || 0, 'earlier answers and rules')
-  ].join('');
-  renderBatch(st.batch_size || 30);
+  const seq = ++REV.seq;
+  const [d, st] = await Promise.all([api('/api/queue?limit=8'), refreshNav()]);
+  if (seq !== REV.seq) return;
+  REV.status = st;
+  renderReviewBar(st);
   renderUpdate(st);
-  renderSegments();
-  renderDemo(st);
+  const cards = $('#review-cards');
+  $('#review-keys').hidden = true;
 
   if (st.status === 'running') {
-    $('#review-cards').innerHTML =
-      `<div class="panel empty"><strong>${st.message || 'Updating the timeline'}…</strong>
-       <div class="small muted" style="margin-top:6px">This can take a minute.</div></div>`;
+    REV.shown = null;
+    cards.innerHTML = `<div class="panel empty"><div class="spinner"></div><strong>${esc(st.message || 'Updating')}…</strong>This can take a minute.</div>`;
     clearTimeout(loadQueue._t);
     loadQueue._t = setTimeout(() => { if (current === 'review') loadQueue(); }, 1500);
     return;
   }
   if (st.status !== 'ready') {
-    $('#review-cards').innerHTML =
-      `<div class="panel empty">Run the checks in step 2 first.</div>`;
+    REV.shown = null;
+    cards.innerHTML = `<div class="panel empty"><strong>Nothing to review yet</strong>Run the scan first.
+      <div><button class="action primary" onclick="show('run')">Go to scan</button></div></div>`;
     return;
   }
-  if (!d.points.length) {
-    $('#review-cards').innerHTML =
-      `<div class="panel empty"><strong>Nothing left to review.</strong>
-       <div class="small muted" style="margin-top:6px">${st.update?.walk
-         ? 'Every period has had its batch. Validate on the held-out part above to see how well it carries over.'
-         : 'Every reading the system was unsure about has been decided.'}</div></div>`;
+  REV.points = d.points.filter(p => !REV.pending.has(p.id));
+  if (!REV.points.length) {
+    REV.shown = null;
+    cards.innerHTML = st.update?.walk
+      ? `<div class="panel empty"><strong>Every period has had its batch</strong>See how well it carries over to data it never asked about.
+         <div><button class="action primary" onclick="show('validate')">Go to validation</button></div></div>`
+      : `<div class="panel empty"><strong>Nothing left to review</strong>Every reading the system was unsure about is decided.</div>`;
     return;
   }
-  $('#review-cards').innerHTML = d.points.map(card).join('');
-  $$('svg.chart[data-chart]').forEach(attachCrosshair);
+  if (!REV.points.some(p => p.id === REV.shown)) showQuestion();
+  else $('#review-keys').hidden = false;
 }
 
-/* How many readings a batch asks about. The queue refills as it runs low, so
-   this is the size of a sitting, not a cap on what can be reviewed. */
+function showQuestion() {
+  const p = REV.points[0];
+  if (!p) { loadQueue(); return; }
+  REV.shown = p.id;
+  $('#review-cards').innerHTML = card(p);
+  attachCrosshair($('#review-cards svg.chart'));
+  $('#review-keys').hidden = false;
+}
+
+async function submitAnswer(id, url, body, message) {
+  REV.pending.add(id);
+  REV.points = REV.points.filter(p => p.id !== id);
+  const answered = REV.status?.update?.answers_since ?? 0;
+  if (REV.status?.update) REV.status.update.answers_since = answered + 1;
+  renderReviewBar(REV.status);
+  const el = $('#card-' + id);
+  if (el) el.classList.add('q-exit');
+  await new Promise(r => setTimeout(r, 120));
+  if (REV.points.length) showQuestion();
+  else $('#review-cards').innerHTML = '<div class="panel empty"><div class="spinner"></div>Saving…</div>';
+  const r = await post(url, body);
+  REV.pending.delete(id);
+  flash(r.ok ? message(r) : 'Not saved: ' + (r.error || 'unknown error'));
+  loadQueue();
+}
+
+window.decide = (id, label) => {
+  const reason = ($('#why-' + id)?.value || '').trim();
+  const scope = $('#stretch-' + id)?.checked ? 'stretch' : 'point';
+  return submitAnswer(id, '/api/label', {id, label, reason, scope}, r => {
+    const parts = [label === 'anomaly' ? 'Saved as an error' : 'Saved as fine'];
+    if (r.applied_to_stretch) parts[0] += `, with ${r.applied_to_stretch} others in its stretch`;
+    if (r.propagated) parts.push(`${r.propagated.toLocaleString()} similar readings re-scored`);
+    if (r.updating) parts.push('batch done, updating later periods');
+    return parts.join(' · ');
+  });
+};
+
+window.skipQuestion = () => {
+  if (REV.points.length < 2) { flash('This is the only question loaded.'); return; }
+  REV.points.push(REV.points.shift());
+  showQuestion();
+};
+
+/* Keys act on the question on screen, unless typing in a field. */
+addEventListener('keydown', e => {
+  if (current !== 'review' || !REV.shown || e.metaKey || e.ctrlKey || e.altKey) return;
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && e.target.type !== 'checkbox';
+  if (typing) { if (e.key === 'Escape') e.target.blur(); return; }
+  if ($('#upload-dialog').open) return;
+  const id = REV.shown, k = e.key.toLowerCase();
+  if (k === 'f') decide(id, 'normal');
+  else if (k === 'e') decide(id, 'anomaly');
+  else if (k === 's') skipQuestion();
+  else if (k === 'r') { $('#why-' + id)?.focus(); e.preventDefault(); }
+  else if (k === 'a') { const c = $('#stretch-' + id); if (c) c.checked = !c.checked; }
+  else if ('1234'.includes(k)) zoom(id, VIEWS[+k - 1][0]);
+});
+
+function renderReviewBar(st) {
+  if (!st) return;
+  const u = st.update || {}, n = u.answers_since || 0, size = st.batch_size || 30;
+  $('#batch-progress').innerHTML = st.status === 'idle' ? '' :
+    `${u.period ? `<b>${u.period}</b>` : ''}<span class="meter" role="progressbar" aria-valuenow="${n}" aria-valuemax="${size}"
+       aria-label="Answers in this batch"><i style="width:${Math.min(100, n / size * 100)}%"></i></span>
+     <span>${n} of ${size} answers</span>`;
+  renderBatch(size);
+  const WALK = [['Q', 'Quarters'], ['M', 'Months'], ['', 'All at once']];
+  $('#walk').innerHTML = `<span class="seg-group">${WALK.map(([k, label]) =>
+    `<button class="seg ${k === (u.walk || '') ? 'on' : ''}" aria-pressed="${k === (u.walk || '')}" onclick="setWalk('${k}')">${label}</button>`).join('')}</span>`;
+  const busy = st.status !== 'ready';
+  $('#update-note').textContent = n ? `Apply ${n} answer${n === 1 ? '' : 's'} now` : 'Updates after each batch';
+  const b = $('#btn-update');
+  b.disabled = busy || !n;
+  b.onclick = async () => { $('#review-menu').removeAttribute('open'); await post('/api/update'); loadQueue(); };
+  const d = st.demo || {};
+  $('#demo-controls').innerHTML = d.autofill
+    ? `<button class="action" id="btn-autofill" ${busy ? 'disabled' : ''} title="The technician's record answers this batch${st.version?.llm ? '; Claude writes rules from it, about $0.05' : ''}"><span class="tag">DEMO</span> Answer from the record</button>` : '';
+  if (d.autofill) $('#btn-autofill').onclick = autofill;
+  renderStrip();
+}
+
 function renderBatch(n) {
-  $('#batch').innerHTML = '<span class="small muted">Questions per batch</span> ' +
-    `<span class="seg-group" role="group" aria-label="Questions per batch">` +
+  $('#batch').innerHTML = `<span class="seg-group" role="group" aria-label="Questions per batch">` +
     [10, 30, 50, 100].map(k => `<button class="seg ${k === n ? 'on' : ''}" aria-pressed="${k === n}"
       onclick="setBatch(${k})">${k}</button>`).join('') + '</span>';
 }
 window.setBatch = async n => { await post('/api/settings', {batch_size: n}); loadQueue(); };
+window.setWalk = async k => { await post('/api/settings', {walk: k}); REV.shown = null; loadQueue(); };
 
-/* ---------- updating the timeline after each batch ----------
-   A finished batch applies itself to the rest of the timeline. This says how
-   close the next update is, and what the last one changed, with examples to
-   spot-check and a way to turn off any rule that went too far. */
-function renderUpdate(st) {
-  const u = st.update || {}, n = u.answers_since || 0, size = st.batch_size || 30;
-  const busy = st.status !== 'ready';
-  const WALK = [['', 'Whole timeline'], ['Q', 'By quarter'], ['M', 'By month']];
-  $('#update-bar').innerHTML = st.status === 'idle' ? '' : `
-    <span class="small muted">${n} of ${size} answers until the timeline updates</span>
-    <button class="action small-btn" id="btn-update" ${busy || !n ? 'disabled' : ''}>Update now</button>
-    <div class="spacer"></div>
-    <span class="small muted">${u.walk && u.period ? `Reviewing ${u.period}` : 'Ask about'}</span>
-    <span class="seg-group">${WALK.map(([k, label]) =>
-      `<button class="seg ${k === (u.walk || '') ? 'on' : ''}" aria-pressed="${k === (u.walk || '')}"
-        onclick="setWalk('${k}')">${label}</button>`).join('')}</span>`;
-  const b = $('#btn-update');
-  if (b) b.onclick = async () => { await post('/api/update'); loadQueue(); };
-  $('#update-summary').innerHTML = u.last ? updateSummary(u.last, st) : '';
-}
-window.setWalk = async k => { await post('/api/settings', {walk: k}); loadQueue(); };
-
-/* ---------- reviewing period by period, then validating ----------
-   Each period is measured the moment it comes up, before anyone has answered
-   about it: all it knows came from earlier periods, so this is a fair measure. */
-const arrow = (a, b, f) => `${f(a)} → <strong>${f(b)}</strong>`;
-
-async function renderSegments() {
+/* Where the review is along the timeline: green reviewed, blue now, grey to come. */
+async function renderStrip() {
   const d = await api('/api/segments');
-  const count = n => (n ?? 0).toLocaleString();
+  const years = {};
+  d.segments.forEach(s => (years[s.period.slice(0, 4)] = years[s.period.slice(0, 4)] || []).push(s));
   const STATUS = {reviewed: 'reviewed, stays as it is', current: 'under review', upcoming: 'updates after each batch'};
-  const strip = d.segments.length ? `<div class="seg-strip" role="list" aria-label="Periods">${d.segments.map(s =>
-    `<div class="seg-cell ${s.status}" role="listitem" title="${s.period}: ${STATUS[s.status]}. ${count(s.needs_review)} open flags, ${count(s.answers)} answered">${s.period.replace(/^20/, "'")}</div>`).join('')}</div>` : '';
-  const rows = d.segments.filter(s => s.measured).map(s => {
-    const a = s.measured.without_memory, b = s.measured.with_memory;
-    const scored = !!b.score;
-    return `<tr><td class="nowrap">${s.period}${s.measured.clean ? '' : ' *'}</td>
-      <td class="num">${count(s.measured.answers)}</td>
-      <td class="num">${arrow(a.needs_review, b.needs_review, count)}</td>
-      ${scored ? `<td class="num">${arrow(a.score.fp, b.score.fp, count)}</td>
-        <td class="num">${arrow(a.score.precision, b.score.precision, pct)}</td>
-        <td class="num">${arrow(a.score.recall, b.score.recall, pct)}</td>` : ''}</tr>`;
-  });
-  const scored = d.segments.some(s => s.measured?.with_memory.score);
-  const tainted = d.segments.some(s => s.measured && !s.measured.clean);
-  const table = rows.length ? `<details ${d.frozen_until ? 'open' : ''}><summary>What each period looked like before anyone answered about it</summary>
-    <div class="table-wrap"><table>
-      <thead><tr><th>Period</th><th class="num">Answers so far</th><th class="num">Left for review, no memory → memory</th>
-        ${scored ? `<th class="num">False alarms</th><th class="num">Precision</th><th class="num">Recall</th>` : ''}</tr></thead>
-      <tbody>${rows.join('')}</tbody></table></div>
-    <p class="small muted">Everything a period knows came from earlier periods, so this is a fair test of learning.
-      ${tainted ? '* Memory already held answers from this period or later, so this row is not a fair test.' : ''}</p></details>` : '';
-  $('#segments').innerHTML = strip + table + validationBlock(d);
-  const b = $('#btn-validate');
-  if (b) b.onclick = async () => { await post('/api/validate'); loadQueue(); };
+  const quarters = d.walk === 'Q';
+  $('#strip').innerHTML = d.segments.length ? `<div class="strip" role="list" aria-label="Periods">${Object.entries(years).map(([y, rows]) =>
+    `<div class="strip-year" style="--n:${rows.length}"><span>${y}</span><div class="strip-cells">${rows.map(s =>
+      `<div class="seg-cell ${s.status}" role="listitem" title="${s.period}: ${STATUS[s.status]}. ${s.needs_review.toLocaleString()} open, ${s.answers} answered">${quarters ? s.period.slice(4) : ''}</div>`).join('')}</div></div>`).join('')}</div>` : '';
 }
 
-function validationBlock(d) {
-  const held = d.split.validation;
-  if (!held) return `<p class="small muted seg-note">Nothing is held out for validation. Set a split in step 1 to have some.</p>`;
-  const v = d.validation;
-  const line = (name, f) => `<tr><td>${name}</td><td class="num">${f(v.without_memory)}</td><td class="num">${f(v.with_memory)}</td></tr>`;
-  const count = n => (n ?? 0).toLocaleString();
-  const table = v ? `<div class="table-wrap"><table>
-      <thead><tr><th>${v.period[0]} to ${v.period[1]}</th><th class="num">Checks alone</th><th class="num">With ${count(v.answers)} answers</th></tr></thead>
-      <tbody>
-        ${line('Flagged', x => count(x.flagged))}
-        ${line('Settled as errors', x => count(x.settled_error))}
-        ${line('Dismissed', x => count(x.settled_fine))}
-        ${line('Left for review', x => count(x.needs_review))}
-        ${v.scored ? line('Precision', x => pct(x.score.precision)) + line('Recall', x => pct(x.score.recall)) +
-          line('F1', x => pct(x.score.f1)) + line('False alarms', x => count(x.score.fp)) : ''}
-      </tbody></table></div>
-    ${v.scored ? '' : '<p class="small muted">No answer key, so this shows how the workload changed, not whether the decisions are right.</p>'}
-    ${v.n_answers_inside ? `<div class="notice warn">${count(v.n_answers_inside)} answers in memory come from inside this period, so the result is flattering.</div>` : ''}
-    ${v.looks > 1 ? `<p class="small muted">Run ${v.looks} times. Keep changing things until this looks good and it stops being a fair test.</p>` : ''}` : '';
-  return `<div class="validate-box">
-    <div class="row-between"><h3>Validation</h3>
-      <button class="action ${d.finished ? 'primary' : ''}" id="btn-validate">${v ? 'Validate again' : 'Validate on the held-out part'}</button></div>
-    <p class="small muted">Applies what was learned to data it has never asked about, read-only: nothing here goes into memory.
-      Best run once, after the last period.</p>${table}</div>`;
+/* ---------- what the last update changed ---------- */
+let dismissedUpdate = null;
+function renderUpdate(st) {
+  const x = st.update?.last, key = x && JSON.stringify([x.n_answers, x.settled_error, x.settled_fine, x.no_longer_flagged, st.progress?.length]);
+  $('#update-summary').innerHTML = x && key !== dismissedUpdate ? updateSummary(x, st) : '';
+  const c = $('#update-summary .ghost');
+  if (c) c.onclick = () => { dismissedUpdate = key; $('#update-summary').innerHTML = ''; };
 }
 
 function updateSummary(x, st) {
   const num = n => (n || 0).toLocaleString();
-  const rule = (r, verb) => `<li>${r.statement}
-    <span class="muted">(${verb}${r.n_settled ? `; decided ${num(r.n_settled)} readings` : ''})</span>
+  const rule = (r, verb) => `<li>${esc(r.statement)}
+    <span class="muted">(${verb}${r.n_settled ? `; decided ${num(r.n_settled)}` : ''})</span>
     <button class="action small-btn" onclick="ruleOff('${r.id}')">Turn off</button></li>`;
   const rules = [...x.rules_written.map(r => rule(r, 'new')), ...x.rules_used.map(r => rule(r, 'existing'))];
   const stricter = Object.entries(x.no_longer_flagged_by_check)
     .map(([k, v]) => `${CHECK[k] || k}: ${num(v)}`).join(' · ');
   return `<div class="update-summary">
-    <h3>${x.n_answers ? `Your last ${x.n_answers} answers updated the timeline` : 'The timeline was updated'}</h3>
-    ${st.update?.walk ? '<p class="small muted">Only later periods changed; periods already reviewed stay as they were.</p>' : ''}
+    <h3>${x.n_answers ? `Your ${x.n_answers} answers updated the later periods` : 'Later periods updated'}</h3>
+    <button class="ghost">Dismiss</button>
+    <p class="sub-line">${st.update?.walk ? 'Reviewed periods stay as they were.' : ''} ${x.new_flags ? `${num(x.new_flags)} new flags.` : ''}</p>
     <div class="tiles">
-      ${tile('Settled, no need to ask', num(x.settled_error + x.settled_fine), `${num(x.settled_error)} errors, ${num(x.settled_fine)} fine`)}
-      ${tile('Now lean fine', num(x.leans_fine), 'were leaning error')}
-      ${tile('Now lean error', num(x.leans_error), 'were leaning fine')}
+      ${tile('Settled', num(x.settled_error + x.settled_fine), `${num(x.settled_error)} errors, ${num(x.settled_fine)} fine`)}
       ${tile('No longer flagged', num(x.no_longer_flagged), stricter || 'no check got stricter')}
-      ${tile('Re-scored, same lean', num(x.rescored))}
+      ${tile('Now lean fine', num(x.leans_fine))}
+      ${tile('Now lean error', num(x.leans_error))}
+      ${tile('Re-scored', num(x.rescored))}
     </div>
-    ${x.later || x.new_flags ? `<p class="small muted" style="margin-top:8px">${x.later ? `${num(x.later)} of these readings come later in the timeline than anything you answered. ` : ''}
-      ${x.new_flags ? `${num(x.new_flags)} new flags appeared.` : ''}</p>` : ''}
-    ${x.rules_error ? `<div class="notice warn">Rules were not written this time (${x.rules_error}); your answers are kept for the next batch.</div>` : ''}
-    ${rules.length ? `<details open><summary>Rules behind this update</summary><ul class="small rule-list">${rules.join('')}</ul>
-      ${x.rules_refused ? `<p class="small muted">${x.rules_refused} proposed rule(s) refused by the safety checks.</p>` : ''}</details>` : ''}
-    ${x.examples.length ? `<details><summary>Spot-check what changed for you</summary><div class="table-wrap"><table>
+    ${x.rules_error ? `<div class="notice warn">Rules not written (${esc(x.rules_error)}). Your answers are kept for the next batch.</div>` : ''}
+    ${rules.length ? `<details><summary>Rules behind this (${rules.length})</summary><ul class="small rule-list">${rules.join('')}</ul>
+      ${x.rules_refused ? `<p class="small muted">${x.rules_refused} proposed rules refused by the safety checks.</p>` : ''}</details>` : ''}
+    ${x.examples.length ? `<details><summary>Spot-check ${x.examples.length} changes</summary><div class="table-wrap"><table>
       <thead><tr><th>Reading</th><th>Now</th><th>Because</th><th></th></tr></thead>
       <tbody>${x.examples.map(e => `<tr id="spot-${e.id}">
-        <td>${niceVar(e.variable)} · ${e.station} · ${e.timestamp} · ${fmt(e.value, 2)} ${unit(e.variable)}</td>
+        <td>${esc(niceVar(e.variable))} · ${esc(e.station)} · ${e.timestamp} · ${fmt(e.value, 2)} ${unit(e.variable)}</td>
         <td class="nowrap">${e.outcome === 'error' ? `<span class="badge critical">${e.settled ? 'Error' : 'Leans error'}</span>` : `<span class="badge good">${e.settled ? 'Fine' : 'Leans fine'}</span>`}</td>
-        <td>${e.cause}</td>
-        <td><button class="action small-btn" onclick="spotWrong('${e.id}','${e.outcome}')">That's wrong</button></td></tr>`).join('')}
+        <td>${esc(e.cause)}</td>
+        <td><button class="action small-btn" onclick="spotWrong('${e.id}','${e.outcome}')">Wrong</button></td></tr>`).join('')}
       </tbody></table></div></details>` : ''}
   </div>`;
 }
 window.ruleOff = async id => {
   const r = await post('/api/rule_disabled', {id, disabled: true});
-  flash(r.ok ? 'Rule turned off. Updating the timeline without it.' : 'Not changed: ' + (r.error || 'unknown error'));
+  flash(r.ok ? 'Rule off. Updating without it.' : 'Not changed: ' + (r.error || 'unknown error'));
   loadQueue();
 };
 window.spotWrong = async (id, outcome) => {
@@ -609,69 +724,175 @@ window.spotWrong = async (id, outcome) => {
   if (r.updating) loadQueue();
 };
 
-/* ---------- demo: answers from the technician's record ----------
-   A dataset that ships the technician's answer key can answer the questions
-   itself -- the same simulated analyst the experiments use -- and every run
-   and batch is scored against the key, so learning can be watched. */
-function renderDemo(st) {
-  const d = st.demo || {}, box = $('#demo');
-  if (!d.answer_key) { box.style.display = 'none'; return; }
-  box.style.display = '';
-  $('#demo h3').textContent = d.autofill ? 'Demo: answer from the technician\'s record'
-                                         : 'Demo: scored against the technician\'s record';
-  const busy = st.status !== 'ready';
-  $('#demo-controls').innerHTML = d.autofill
-    ? `<button class="action primary" id="btn-autofill" ${busy ? 'disabled' : ''}>Answer this batch from the record</button>
-       <span class="small muted">Then the timeline updates by itself${st.version?.llm ? ', with Claude writing rules from the answers (about $0.05 per batch)' : ''}.</span>`
-    : `<span class="small muted">Answering from the record is off on test data, so its answers never reach memory.</span>`;
-  if (d.autofill) $('#btn-autofill').onclick = autofill;
-  $('#demo-progress').innerHTML = progressTable(st.progress || []);
+/* ---------- demo: answers from the technician's record ---------- */
+async function autofill() {
+  const b = $('#btn-autofill');
+  b.disabled = true;
+  b.textContent = 'Answering…';
+  const r = await post('/api/autofill');
+  if (!r.ok) { flash('Not answered: ' + (r.error || 'unknown error')); loadQueue(); return; }
+  const head = `The record answered ${r.answered}: ${r.n_errors} error${r.n_errors === 1 ? '' : 's'}, ` +
+    `${r.answered - r.n_errors} fine` + (r.skipped ? `, ${r.skipped} skipped` : '');
+  $('#demo-result').innerHTML = `<details><summary>${head}</summary>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Reading</th><th>Check</th><th>Answer</th><th>What the technician did</th></tr></thead>
+      <tbody>${r.answers.map(a => `<tr>
+        <td>${esc(niceVar(a.variable))} · ${esc(a.station)} · ${a.timestamp}</td><td class="nowrap">${CHECK[a.detector] || a.detector}</td>
+        <td class="nowrap">${a.label === 'anomaly' ? '<span class="badge critical">Error</span>' : '<span class="badge good">Fine</span>'}</td>
+        <td>${esc(a.reason)}</td></tr>`).join('')}</tbody></table></div></details>`;
+  loadQueue();
 }
+
+/* ---------- 4. validate ---------- */
+$('#btn-validate').onclick = async () => {
+  $('#btn-validate').disabled = true;
+  await post('/api/validate');
+  loadValidate();
+};
+
+const CURVE = {metric: 'fp'};
+const METRICS = {
+  fp: ['False alarms', m => m.score?.fp, 'count'],
+  needs_review: ['Left for review', m => m.needs_review, 'count'],
+  precision: ['Precision', m => m.score?.precision, 'share'],
+  recall: ['Recall', m => m.score?.recall, 'share'],
+};
+
+async function loadValidate() {
+  const [d, st] = await Promise.all([api('/api/segments'), refreshNav()]);
+  const held = d.split.validation, v = d.validation, btn = $('#btn-validate');
+  const running = st.status === 'running';
+  btn.disabled = running || !held;
+  btn.textContent = running ? 'Working…' : v ? 'Validate again' : 'Validate on held-out data';
+  btn.className = 'action ' + (v && !d.finished ? '' : 'primary');
+  $('#val-lede').textContent = !held ? 'Nothing is held out. Set a split in Data to have something to test on.'
+    : 'Applies what was learned to data it never asked about. Read-only, and best run once, after the last period.';
+  $('#val-error').innerHTML = st.error ? `<div class="notice err">${esc(st.error)}</div>` : '';
+  $('#val-result').innerHTML = running ? `<div class="panel empty"><div class="spinner"></div><strong>${esc(st.message || 'Validating')}…</strong></div>` : v ? validationResult(v) : '';
+  if (v) $('#nav-validate').textContent = v.scored ? `Precision ${pct(v.with_memory.score.precision)}` : 'Done';
+  renderCurve(d.segments.filter(s => s.measured));
+  $('#train-score').style.display = (st.progress || []).length ? '' : 'none';
+  $('#demo-progress').innerHTML = progressTable(st.progress || []);
+  if (running) { clearTimeout(loadValidate._t); loadValidate._t = setTimeout(() => { if (current === 'validate') loadValidate(); }, 1200); }
+}
+
+/* Before, after, and which way that is good: recall falling is a cost, and says so. */
+function validationResult(v) {
+  const a = v.without_memory, b = v.with_memory;
+  const num = n => (n ?? 0).toLocaleString();
+  const change = (x, y, goodWhenDown, f) => {
+    if (!x) return '';
+    // Rates change in points; counts in percent. "+15%" of a precision would misread.
+    const c = f === pct ? y - x : (y - x) / x, good = goodWhenDown ? c <= 0 : c >= 0;
+    const size = f === pct ? `${(Math.abs(c) * 100).toFixed(1)} pts` : `${Math.round(Math.abs(c) * 100)}%`;
+    return Math.abs(c) < .005 ? '<span class="change">no change</span>'
+      : `<span class="change ${good ? 'better' : 'worse'}">${c > 0 ? '+' : '−'}${size}</span>`;
+  };
+  const card = (name, x, y, f, down) => `<div class="score"><div class="label">${name}</div>
+    <div class="value">${f(y)}</div><div class="from">from ${f(x)} · ${change(x, y, down, f)}</div></div>`;
+  const cards = v.scored ? [
+    card('Precision', a.score.precision, b.score.precision, pct, false),
+    card('False alarms', a.score.fp, b.score.fp, num, true),
+    card('Left for review', a.needs_review, b.needs_review, num, true),
+    card('Recall', a.score.recall, b.score.recall, pct, false),
+    card('F1', a.score.f1, b.score.f1, pct, false),
+  ] : [
+    card('Flagged', a.flagged, b.flagged, num, true),
+    card('Left for review', a.needs_review, b.needs_review, num, true),
+    card('Settled as errors', a.settled_error, b.settled_error, num, false),
+  ];
+  return `<p class="val-meta">${v.period[0]} to ${v.period[1]}: checks alone vs. with ${num(v.answers)} answers.</p>
+    <div class="score-grid">${cards.join('')}</div>
+    ${v.scored ? '' : '<div class="notice warn">No answer key: this shows how the workload changed, not whether the decisions are right.</div>'}
+    ${v.n_answers_inside ? `<div class="notice warn">${num(v.n_answers_inside)} answers in memory come from inside this period, so this result is flattering.</div>` : ''}
+    ${v.looks > 1 ? `<div class="notice warn">Run ${v.looks} times. The more it guides changes, the less fair this test becomes.</div>` : ''}`;
+}
+
+function renderCurve(rows) {
+  const box = $('#curve');
+  if (!rows.length) {
+    $('#curve-metric').innerHTML = '';
+    box.innerHTML = '<div class="empty small">Appears once a scan has run.</div>';
+    return;
+  }
+  const scored = rows.some(r => r.measured.with_memory.score);
+  if (!scored) CURVE.metric = 'needs_review';
+  const keys = scored ? Object.keys(METRICS) : ['needs_review'];
+  $('#curve-metric').innerHTML = `<span class="seg-group">${keys.map(k =>
+    `<button class="seg ${k === CURVE.metric ? 'on' : ''}" aria-pressed="${k === CURVE.metric}" onclick="curveMetric('${k}')">${METRICS[k][0]}</button>`).join('')}</span>`;
+  const [name, get, kind] = METRICS[CURVE.metric];
+  const show = kind === 'share' ? pct : n => (n ?? 0).toLocaleString();
+  const A = rows.map(r => get(r.measured.without_memory) ?? 0), B = rows.map(r => get(r.measured.with_memory) ?? 0);
+  const W = 900, H = 280, L = 52, R = 108, T = 14, Bm = 28;
+  const top = kind === 'share' ? 1 : Math.max(1, ...A, ...B) * 1.08;
+  const X = i => L + (rows.length < 2 ? 0 : i / (rows.length - 1)) * (W - L - R);
+  const Y = v => H - Bm - v / top * (H - T - Bm);
+  const path = arr => arr.map((v, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)} ${Y(v).toFixed(1)}`).join('');
+  const ticks = [0, .25, .5, .75, 1].map(f => f * top);
+  const every = Math.max(1, Math.ceil(rows.length / 10));
+  const taint = rows.some(r => !r.measured.clean);
+  box.innerHTML = `<div class="curve-wrap"><svg class="curve" viewBox="0 0 ${W} ${H}" role="img" aria-label="${name} per period, checks alone and with memory">
+      ${ticks.map(v => `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)"/>
+        <text x="${L - 8}" y="${Y(v) + 4}" font-size="11" text-anchor="end" fill="var(--text-muted)">${kind === 'share' ? Math.round(v * 100) + '%' : Math.round(v).toLocaleString()}</text>`).join('')}
+      ${rows.map((r, i) => i % every ? '' : `<text x="${X(i)}" y="${H - 8}" font-size="11" text-anchor="middle" fill="var(--text-muted)">${r.period}</text>`).join('')}
+      <path d="${path(A)}" fill="none" stroke="var(--peers)" stroke-width="2" stroke-dasharray="5 4"/>
+      <path d="${path(B)}" fill="none" stroke="var(--series-1)" stroke-width="2.5" stroke-linejoin="round"/>
+      <text x="${X(rows.length - 1) + 8}" y="${Y(A[A.length - 1]) + 4}" font-size="12" fill="var(--text-secondary)">Checks alone</text>
+      <text x="${X(rows.length - 1) + 8}" y="${Y(B[B.length - 1]) + 4}" font-size="12" font-weight="600" fill="var(--text-primary)">With memory</text>
+      <g class="xh" style="display:none">
+        <line y1="${T}" y2="${H - Bm}" stroke="var(--text-primary)" opacity=".35"/>
+        <circle class="a" r="4" fill="var(--peers)" stroke="var(--panel)" stroke-width="2"/>
+        <circle class="b" r="5" fill="var(--series-1)" stroke="var(--panel)" stroke-width="2"/>
+      </g>
+    </svg><div class="tip"></div></div>
+    <div class="legend" style="margin-top:6px">
+      <span class="key"><span class="swatch" style="height:0;border-top:2px dashed var(--peers)"></span>Checks alone</span>
+      <span class="key"><span class="swatch" style="background:var(--series-1)"></span>With memory</span>
+    </div>
+    ${taint ? '<p class="small muted" style="margin:6px 0 0">Some periods are marked in the table: memory already held answers from them or later, so they are not a fair test.</p>' : ''}
+    <details class="small" style="margin-top:8px"><summary>Show as a table</summary><div class="table-wrap"><table>
+      <thead><tr><th>Period</th><th class="num">Answers so far</th><th class="num">Checks alone</th><th class="num">With memory</th></tr></thead>
+      <tbody>${rows.map((r, i) => `<tr><td>${r.period}${r.measured.clean ? '' : ' (not a fair test)'}</td><td class="num">${r.measured.answers.toLocaleString()}</td>
+        <td class="num">${show(A[i])}</td><td class="num">${show(B[i])}</td></tr>`).join('')}</tbody></table></div></details>`;
+  const svg = box.querySelector('svg'), tip = box.querySelector('.tip'), xh = svg.querySelector('.xh');
+  svg.addEventListener('pointermove', e => {
+    const r = svg.getBoundingClientRect(), x = (e.clientX - r.left) / r.width * W;
+    const i = Math.max(0, Math.min(rows.length - 1, Math.round((x - L) / (W - L - R) * (rows.length - 1))));
+    xh.style.display = '';
+    xh.querySelector('line').setAttribute('x1', X(i)); xh.querySelector('line').setAttribute('x2', X(i));
+    const a = xh.querySelector('.a'), b = xh.querySelector('.b');
+    a.setAttribute('cx', X(i)); a.setAttribute('cy', Y(A[i])); b.setAttribute('cx', X(i)); b.setAttribute('cy', Y(B[i]));
+    tip.innerHTML = `<div class="tip-time">${rows[i].period}</div>
+      <div>Checks alone: ${show(A[i])}</div><div><strong>With memory: ${show(B[i])}</strong></div>
+      <div class="tip-muted">after ${rows[i].measured.answers.toLocaleString()} answers</div>`;
+    tip.style.display = 'block';
+    const px = X(i) / W * r.width;
+    tip.style.left = (px + 14 + tip.offsetWidth > r.width ? px - 14 - tip.offsetWidth : px + 14) + 'px';
+  });
+  svg.addEventListener('pointerleave', () => { xh.style.display = 'none'; tip.style.display = 'none'; });
+}
+window.curveMetric = k => { CURVE.metric = k; loadValidate(); };
 
 function progressTable(rows) {
   if (!rows.length) return '';
-  // Where it started, then the latest steps.
   const shown = rows.length > 7 ? [rows[0], null, ...rows.slice(-5)] : rows;
   const body = shown.map(x => x === null
-    ? `<tr><td colspan="6" class="muted">… ${rows.length - 6} more steps</td></tr>`
-    : `<tr><td>${x.event}</td>
+    ? `<tr><td colspan="6" class="muted">… ${rows.length - 6} more</td></tr>`
+    : `<tr><td>${esc(x.event)}</td>
       <td class="num">${x.answers.toLocaleString()}</td>
       <td class="num">${pct(x.precision)}</td><td class="num">${pct(x.recall)}</td>
       <td class="num">${x.fp.toLocaleString()}</td><td class="num">${x.needs_review.toLocaleString()}</td></tr>`).join('');
   return `<div class="table-wrap"><table>
-    <thead><tr><th>After</th><th class="num">Answers in memory</th>
-      <th class="num" title="Of the readings it treats as errors, the share the technician also marked">Precision</th>
-      <th class="num" title="Of the readings the technician marked, the share it treats as errors">Recall</th>
-      <th class="num" title="Readings it treats as errors that the technician accepted">False alarms</th>
-      <th class="num">Left for review</th></tr></thead><tbody>${body}</tbody></table></div>
-    <p class="small muted">Scored hour by hour against the technician's record of this same data.</p>`;
+    <thead><tr><th>After</th><th class="num">Answers</th><th class="num">Precision</th><th class="num">Recall</th>
+      <th class="num">False alarms</th><th class="num">Left for review</th></tr></thead><tbody>${body}</tbody></table></div>`;
 }
-
-async function autofill() {
-  $('#btn-autofill').disabled = true;
-  $('#btn-autofill').textContent = 'Answering…';
-  const r = await post('/api/autofill');
-  if (!r.ok) { flash('Not answered: ' + (r.error || 'unknown error')); loadQueue(); return; }
-  const head = `The record answered ${r.answered}: ${r.n_errors} error${r.n_errors === 1 ? '' : 's'}, ` +
-    `${r.answered - r.n_errors} fine` + (r.skipped ? `; ${r.skipped} skipped, the record can't settle them` : '');
-  $('#demo-result').innerHTML = `<details><summary>${head}. Show the answers</summary>
-    <div class="table-wrap"><table>
-      <thead><tr><th>Reading</th><th>Check</th><th>Answer</th><th>What the technician did</th></tr></thead>
-      <tbody>${r.answers.map(a => `<tr>
-        <td>${niceVar(a.variable)} · ${a.station} · ${a.timestamp}</td><td class="nowrap">${CHECK[a.detector] || a.detector}</td>
-        <td class="nowrap">${a.label === 'anomaly' ? '<span class="badge critical">Error</span>' : '<span class="badge good">Fine</span>'}</td>
-        <td>${a.reason}</td></tr>`).join('')}</tbody></table></div></details>`;
-  flash(head + (r.propagated ? `. ${r.propagated.toLocaleString()} similar readings re-scored.` : '.'));
-  loadQueue();
-}
-
 
 function severity(p) {
   const c = p.confidence ?? 0.5;
   if (c >= 0.85) return ['critical', 'Almost certainly an error'];
   if (c >= 0.6)  return ['warning',  'Probably an error'];
-  if (c >= 0.4)  return ['warning',  'Unclear — needs your judgement'];
-  return ['good', 'Probably a real reading'];
+  if (c >= 0.4)  return ['warning',  'Unclear'];
+  return ['good', 'Probably real'];
 }
 
 /* The evidence in one line: the number that raised the flag, and whether the
@@ -788,18 +1009,21 @@ function card(p) {
   const [tone, toneLabel] = severity(p);
   const u = unit(p.variable), s = p.series || {};
   const stretch = p.stretch && p.stretch.run_length > 1;
-  const v = viewOf(p.id);
+  const v = viewOf(p.id), conf = Math.round((p.confidence ?? .5) * 100);
   return `
-  <div class="panel" id="card-${p.id}">
+  <article class="q-card" id="card-${p.id}">
     <div class="review-head">
-      <span class="reading">${fmt(p.value, 2)} <span class="muted small">${u}</span></span>
-      <span class="small">${niceVar(p.variable)} · ${s.station_name || p.sensor_id} · ${p.timestamp.slice(0, 16)}</span>
-      <div class="spacer"></div>
-      <span class="badge warning">${CHECK[p.detector] || p.detector}</span>
-      <span class="badge ${tone}">${toneLabel}</span>
+      <div>
+        <div class="reading">${fmt(p.value, 2)} <span class="muted small">${u}</span></div>
+        <div class="where">${esc(niceVar(p.variable))} · ${esc(s.station_name || p.sensor_id)} · ${p.timestamp.slice(0, 16)}</div>
+      </div>
+      <div class="verdict">
+        <div class="row" style="gap:6px"><span class="badge">${CHECK[p.detector] || p.detector}</span><span class="badge ${tone}">${toneLabel}</span></div>
+        <div class="conf" title="How sure the system is that this is an error"><span class="meter"><i style="width:${conf}%"></i></span>${conf}% likely an error</div>
+      </div>
     </div>
     <p class="why-line">${summary(p)}</p>
-    <details class="why-more"><summary>Details</summary>
+    <details class="why-more"><summary>Why it was flagged</summary>
       <ul>${reasons(p).map(r => `<li>${r}</li>`).join('')}</ul></details>
 
     <div class="chart-bar">
@@ -809,21 +1033,22 @@ function card(p) {
       ${legend(p)}
     </div>
     <div class="chartwrap">${chart(p)}<div class="tip" role="status" aria-live="polite"></div></div>
-    <div class="hint">Hover to read values${stretch ? ' · drag across the bracketed stretch to mark only its bad part' : ''}.</div>
+    ${stretch ? '<div class="hint">Drag across the bracketed stretch to mark only its bad part.</div>' : ''}
 
     ${stretchChoice(p)}
-    <input class="reason" id="why-${p.id}" type="text"
-      placeholder="Reason, kept and reused: e.g. 'storm on the 12th', 'sensor cleaned that day'">
+    <input class="reason" id="why-${p.id}" type="text" aria-label="Reason"
+      placeholder="Why? Optional, and reused: “storm on the 12th”, “sensor cleaned that day”">
     ${stretch ? `<div class="mark-result" id="mark-result-${p.id}" style="display:none">
       <span class="small" id="mark-text-${p.id}"></span>
       <button class="action danger" onclick="saveMark('${p.id}')">Save marking</button>
       <button class="action" onclick="clearMark('${p.id}')">Clear</button>
     </div>` : ''}
     <div class="decide">
-      <button class="action danger" title="Marks it for repair" onclick="decide('${p.id}','anomaly')">It's an error</button>
-      <button class="action primary" title="Keeps the original reading" onclick="decide('${p.id}','normal')">It's fine</button>
+      <button class="action fine" title="Keeps the original reading" onclick="decide('${p.id}','normal')">It's fine <kbd>F</kbd></button>
+      <button class="action danger" title="Marks it for repair" onclick="decide('${p.id}','anomaly')">It's an error <kbd>E</kbd></button>
+      <button class="action skip" onclick="skipQuestion()">Skip <kbd>S</kbd></button>
     </div>
-  </div>`;
+  </article>`;
 }
 
 /* When the reading is one of a run, the answer can cover the run. The scope is
@@ -1118,54 +1343,28 @@ window.clearMark = id => {
   $(`#card-${id} .decide`).style.display = '';
 };
 
-window.saveMark = async id => {
+window.saveMark = id => {
   const m = MARKS[id];
   if (!m) return;
   const reason = ($('#why-' + id)?.value || '').trim();
-  const card = $('#card-' + id);
-  if (card) { card.style.opacity = '.45'; card.style.pointerEvents = 'none'; }
-  const r = await post('/api/label_range', {id, reason, ...m});
-  if (!r.ok) { flash('Not saved: ' + (r.error || 'unknown error')); if (card) { card.style.opacity = ''; card.style.pointerEvents = ''; } return; }
-  const parts = [`Saved: ${r.n_errors} reading${r.n_errors === 1 ? '' : 's'} as errors, ${r.n_fine} as fine.`];
-  if (r.propagated) parts.push(`${r.propagated.toLocaleString()} similar readings elsewhere were re-scored.`);
-  flash(parts.join(' ') + (r.updating ? ' Batch done: updating the timeline.' : ''));
   delete MARKS[id];
-  loadQueue();
-};
-
-window.decide = async (id, label) => {
-  const reason = ($('#why-' + id)?.value || '').trim();
-  const scope = $('#stretch-' + id)?.checked ? 'stretch' : 'point';
-  const card = $('#card-' + id);
-  if (card) { card.style.opacity = '.45'; card.style.pointerEvents = 'none'; }
-  const r = await post('/api/label', {id, label, reason, scope});
-  if (!r.ok) { flash('Not saved: ' + (r.error || 'unknown error')); if (card) { card.style.opacity = ''; card.style.pointerEvents = ''; } return; }
-  const parts = [r.applied_to_stretch
-    ? `Saved for this reading and the ${r.applied_to_stretch} others in its stretch.`
-    : 'Saved for this reading only.'];
-  if (r.propagated) parts.push(`${r.propagated.toLocaleString()} similar readings elsewhere were re-scored.`);
-  flash(parts.join(' ') + (r.updating ? ' Batch done: updating the timeline.' : ''));
-  loadQueue();
+  return submitAnswer(id, '/api/label_range', {id, reason, ...m}, r => {
+    const parts = [`Saved: ${r.n_errors} errors, ${r.n_fine} fine`];
+    if (r.propagated) parts.push(`${r.propagated.toLocaleString()} similar readings re-scored`);
+    if (r.updating) parts.push('batch done, updating later periods');
+    return parts.join(' · ');
+  });
 };
 
 function flash(msg) {
-  let el = $('#flash');
-  if (!el) {
-    el = document.createElement('div');
-    el.id = 'flash';
-    el.style.cssText =
-      'position:fixed;bottom:20px;left:50%;transform:translateX(-50%);' +
-      'background:var(--panel);border:1px solid var(--line-strong);border-radius:8px;' +
-      'padding:10px 16px;font-size:14px;box-shadow:0 2px 12px rgba(0,0,0,.12);z-index:50';
-    document.body.appendChild(el);
-  }
+  const el = $('#flash');
   el.textContent = msg;
-  el.style.display = '';
+  el.hidden = false;
   clearTimeout(el._t);
-  el._t = setTimeout(() => el.style.display = 'none', 3200);
+  el._t = setTimeout(() => { el.hidden = true; }, 3200);
 }
 
-/* ---------- 4. memory ---------- */
+/* ---------- 5. memory ---------- */
 // How a learned threshold reads to an analyst.
 const PARAM = {
   n_sigma:    v => `a jump must sit ${fmt(v)} typical spreads from normal`,
@@ -1199,15 +1398,15 @@ async function loadMemory() {
   const st = m.stats || {};
   const v = m.version || {};
   $('#mem-tiles').innerHTML = [
-    tile('Decisions recorded', (st.n_decisions || 0).toLocaleString()),
-    tile('People contributing', st.n_reviewers || 0),
-    tile('Review sessions', st.n_sessions || 0),
+    tile('Decisions', (st.n_decisions || 0).toLocaleString()),
+    tile('People', st.n_reviewers || 0),
+    tile('Sessions', st.n_sessions || 0),
     tile('Rules', (m.rules || []).length)
   ].join('');
 
   $('#mem-version').textContent = v.llm
-    ? `This version uses all three ways of learning. Rule-writing calls ${v.name || v.model} through the API.`
-    : 'This version learns in ways 1 and 2 only: no LLM, no API cost, nothing leaves this machine.';
+    ? `Three ways of learning. Rule-writing calls ${v.name || v.model} through the API.`
+    : 'Two ways of learning, with no AI model: nothing leaves this machine.';
 
   // Broadest and best-evidenced changes first; the rest one click away.
   const ch = (m.policy_changes || []).slice().sort((a, b) => (b.n || 0) - (a.n || 0));
@@ -1220,7 +1419,7 @@ async function loadMemory() {
     ? '<ul class="small">' + ch.slice(0, 5).map(change).join('') + '</ul>' +
       (ch.length > 5 ? `<details class="small"><summary>Show ${ch.length - 5} more</summary>
         <ul>${ch.slice(5).map(change).join('')}</ul></details>` : '')
-    : '<p class="muted small">No changes yet. Run the checks first; after a few answers on the same check, it tunes itself.</p>';
+    : '<p class="muted small">No changes yet. A check tunes itself after a few answers.</p>';
 
   $('#mem-calib tbody').innerHTML = (m.calibration || []).length
     ? m.calibration.map(c => `<tr>
@@ -1240,18 +1439,15 @@ async function loadMemory() {
     : '<p class="muted small">None loaded. Start the app with <code>--checks</code> and a folder of checks.</p>';
 
   $('#mem-examples').innerHTML = `<div class="big-number">${(m.n_examples || 0).toLocaleString()}</div>
-    <div class="muted small">answered flags it compares new flags against</div>`;
+    <div class="muted small">answers to compare with</div>`;
 
   const box = $('#mem-llm-box');
   box.classList.toggle('off', !v.llm);
   if (!v.llm) {
-    $('#mem-llm').innerHTML = `<p class="muted small">Off in this version. Start the app with
-      <code>--llm sonnet</code> to have Claude write your answers up as rules
-      (about $0.05 per batch of answers).</p>`;
+    $('#mem-llm').innerHTML = `<p class="muted small">Off. Start with <code>--llm sonnet</code> to turn answers into rules (about $0.05 a batch).</p>`;
   } else {
     const n = m.answers_not_yet_in_rules || 0;
-    $('#mem-llm').innerHTML = `<p class="muted small">Claude reads your answers and their reasons,
-        and writes the patterns as rules you can read below.</p>
+    $('#mem-llm').innerHTML = `<p class="muted small">Writes patterns in your answers and reasons as rules.</p>
       <button class="action primary" id="btn-rules" ${n && !m.writing_rules ? '' : 'disabled'}>
         ${m.writing_rules ? 'Writing rules…' : `Write rules from ${n} new answer${n === 1 ? '' : 's'}`}</button>
       <p class="small muted" id="rules-status" style="margin-top:8px">
@@ -1265,13 +1461,13 @@ async function loadMemory() {
   const rules = (m.rules || []).slice().sort((a, b) =>
     acting(a) - acting(b) || b.n_supporting - a.n_supporting);
   $('#mem-rules').innerHTML = rules.length
-    ? rules.map(r => `<div style="padding:10px 0;border-bottom:1px solid var(--line)">
+    ? rules.map(r => `<div class="rule ${r.disabled ? 'off' : ''}"><div>
         <div><span class="origin ${r.origin === 'distilled' ? 'model' : ''}">${
-          r.origin === 'distilled' ? 'written by Claude' : 'written by a person'}</span>
-          <strong>${r.statement}</strong></div>
-        <div class="small muted">Covers: ${scopeText(r.scope)} · Action: ${ACTION[r.action] || r.action} ·
-        ${r.disabled ? '<strong>turned off</strong>' : `${r.confidence} confidence`} · upheld ${r.n_supporting}× · from answers by ${r.author || 'unknown'}
-        <button class="action small-btn" onclick="ruleToggle('${r.id}', ${!r.disabled})">${r.disabled ? 'Turn on' : 'Turn off'}</button></div></div>`).join('')
+          r.origin === 'distilled' ? 'Claude' : 'person'}</span>
+          <strong>${esc(r.statement)}</strong></div>
+        <div class="small muted">${esc(scopeText(r.scope))} · ${ACTION[r.action] || r.action} ·
+        ${r.confidence} confidence · upheld ${r.n_supporting}× · from ${esc(r.author || 'unknown')}</div></div>
+        <button class="switch" role="switch" aria-checked="${!r.disabled}" aria-label="Use this rule" onclick="ruleToggle('${r.id}', ${!r.disabled})"></button></div>`).join('')
     : '<p class="muted small">No rules yet.</p>';
 }
 
@@ -1300,12 +1496,14 @@ async function writeRules() {
 
 /* ---------- boot ---------- */
 loadOverview();
-api('/api/status').then(s => {
-  applyStatus(s);
+refreshNav().then(s => {
   if (s.status === 'ready') {
-    renderStages(s); showFindings(s); markDone();
-    $('#btn-run').textContent = 'Run the checks again';
-    $('#run-status').textContent = 'Completed. ' + (s.message || '');
+    renderStages(s); showFindings(s);
+    $('#run-status').textContent = `Done. ${s.n_queue} questions ready.`;
   }
   if (s.status === 'running') poll();
+  api('/api/segments').then(d => {
+    const v = d.validation;
+    if (v) $('#nav-validate').textContent = v.scored ? `Precision ${pct(v.with_memory.score.precision)}` : 'Done';
+  });
 });

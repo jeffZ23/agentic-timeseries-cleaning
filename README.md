@@ -51,14 +51,17 @@ Then open http://127.0.0.1:8000. The `--llm` version needs `ANTHROPIC_API_KEY`.
 
 ## The application
 
-Four numbered steps, in plain language for an analyst who is not a programmer:
+Five steps down the left side, each showing where it stands:
 
-| Step | What it shows |
+| Step | What it does |
 |---|---|
-| **1 · The data** | Upload a CSV, and see or change the training/validation split. Which stations, what they measure, how complete the record is, and every station's whole record of one measurement with faulty hours in red: what the technician fixed (when there is an answer key) or what the checks flag |
-| **2 · Find problems** | The rules each check flags by and the confidence each flag starts with, before anyone answers; then runs the checks and reports what each found. Nothing is changed yet |
-| **3 · Review findings** | Each finished batch updates the rest of the timeline by itself (below). One reading at a time: a one-line reason it was flagged (full detail on request) and a chart to zoom from close-up to three weeks and read exact values. Answer for the reading, for its whole flagged stretch, or drag across the chart to mark just the faulty part. Batches of 10-100 questions |
-| **4 · What it learned** | Every decision and who made it, how each check was retuned, and the rules |
+| **1 · Data** | Upload a CSV (button or drag and drop), drag the training/validation split along whole quarters, and see every station's whole record with faulty hours in red. Marks inside the holdout stay hidden |
+| **2 · Scan** | Runs the checks and shows what each found. Nothing is changed. The rules behind each flag are one click away |
+| **3 · Review** | One question at a time, with the quarters along the top. A one-line reason, a chart to zoom and read exact values, and a confidence meter. Answer for the reading, for its whole flagged stretch, or drag across the chart to mark just the faulty part. Keys: `F` fine, `E` error, `S` skip, `A` whole stretch on or off, `R` reason, `1`-`4` zoom |
+| **4 · Validate** | Runs on the held-out data, read-only, against the checks alone, and charts each period as it looked before anyone answered about it |
+| **5 · Memory** | Every decision and who made it, how each check was retuned, and rules you can switch off |
+
+Light and dark themes, and it works at phone width. No downloads: the page is plain HTML, CSS and JavaScript served locally.
 
 **Each batch updates the timeline.** When a batch of answers is finished, Claude
 writes rules from the answers and reasons (LLM version), and the checks re-run
@@ -93,15 +96,15 @@ quarters, and can be changed in step 1. Two years or more: the last 4 quarters
 are held out, so every season is on both sides. Shorter: about the last quarter
 of the record, with a warning about the seasons it misses. Under 3 full quarters:
 nothing is held out. Questions only come from training, and the holdout is not
-loaded until *Validate* in step 3, which is read-only for memory and compares the
+loaded until *Validate* in step 4, which is read-only for memory and compares the
 checks alone with what was learned. Without an answer key it can show how the
 workload changed, not whether the decisions are right. Repeat runs are counted,
 and answers from inside the holdout are reported. A Logan River `learn` folder
 uses its `validation` folder instead.
 
 **Demo with the answer key.** On data that ships the technician's answer key
-(the Logan River splits), step 3 adds a demo panel: *Answer this batch from the
-record* answers the questions the way the technician did (the simulated
+(the Logan River splits), step 3 adds a demo button: *Answer from the record*
+answers the questions the way the technician did (the simulated
 analyst of the experiments), and every run and batch is scored against the
 record, so the learning can be watched. Answers are recorded as the
 technician's, never the analyst's, and the panel only scores on test data, so

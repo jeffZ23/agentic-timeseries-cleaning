@@ -565,6 +565,12 @@ class AppState:
                     "answers": sum(p.label_source in ("human", "ledger") for p in points),
                     **_tally(points), "measured": curve.get(name),
                 })
+        elif self.walk:                      # after a restart, before the next scan
+            for r in self.curve:
+                end = _period_bounds(r["period"])[1]
+                rows.append({"period": r["period"], "answers": 0, **r["with_memory"], "measured": r,
+                             "status": ("reviewed" if self.frozen_until and end <= self.frozen_until
+                                        else "current" if r["period"] == self.period else "upcoming")})
         return {"walk": self.walk, "period": self.period, "frozen_until": self.frozen_until,
                 "segments": rows, "finished": bool(self.walk and self.points and not self.period),
                 "validation": self.validation, "split": self.split_info()}

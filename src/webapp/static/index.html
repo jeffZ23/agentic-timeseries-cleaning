@@ -3,190 +3,181 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gauge data review</title>
+<title>Gauge Review</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header>
-  <span class="brand">Gauge data review</span>
-  <span class="dataset-chip" id="dataset-chip">loading…</span>
-  <span class="version-chip" id="version-chip" title="Which version of the system is running"></span>
-  <div class="spacer"></div>
-  <nav class="steps" id="steps" aria-label="Workflow">
-    <button data-view="overview"    aria-current="true"><span class="num">1</span>The data</button>
-    <button data-view="run"><span class="num">2</span>Find problems</button>
-    <button data-view="review"><span class="num">3</span>Review findings</button>
-    <button data-view="memory"><span class="num">4</span>What it learned</button>
-  </nav>
-</header>
+<div class="shell">
+  <aside class="rail">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Gauge Review</div>
+    <div class="dataset" id="dataset-chip">Loading…</div>
+    <nav class="steps" id="steps" aria-label="Workflow">
+      <button data-view="overview" aria-current="true"><span class="num">1</span><span class="step-text"><b>Data</b><small id="nav-overview"></small></span></button>
+      <button data-view="run"><span class="num">2</span><span class="step-text"><b>Scan</b><small id="nav-run"></small></span></button>
+      <button data-view="review"><span class="num">3</span><span class="step-text"><b>Review</b><small id="nav-review"></small></span></button>
+      <button data-view="validate"><span class="num">4</span><span class="step-text"><b>Validate</b><small id="nav-validate"></small></span></button>
+      <button data-view="memory"><span class="num">5</span><span class="step-text"><b>Memory</b><small id="nav-memory"></small></span></button>
+    </nav>
+    <div class="rail-foot">
+      <div class="version" id="version-chip" title="Which version of the system is running"></div>
+      <button class="ghost" id="theme-toggle" aria-label="Switch between light and dark">Switch theme</button>
+    </div>
+  </aside>
 
-<main>
-  <!-- 1. THE DATA ------------------------------------------------------- -->
-  <section class="view active" id="view-overview">
-    <div class="panel">
-      <div class="row-between">
-        <h2>What you are working with</h2>
-        <button class="action" id="upload-btn">Upload a CSV</button>
-        <input type="file" id="upload-file" accept=".csv,.tsv,.txt" hidden>
+  <main>
+    <div class="busy-bar" id="busy-bar" hidden></div>
+
+    <!-- 1. DATA ------------------------------------------------------------- -->
+    <section class="view active" id="view-overview">
+      <div class="page-head">
+        <div><h1 id="ov-title">Your data</h1><p class="lede" id="ov-source"></p></div>
+        <div class="head-actions">
+          <button class="action" id="upload-btn">Upload CSV</button>
+          <button class="action primary" onclick="show('run')">Next: scan <span aria-hidden="true">→</span></button>
+          <input type="file" id="upload-file" accept=".csv,.tsv,.txt" hidden>
+        </div>
       </div>
-      <p class="muted small" id="ov-source">Loading…</p>
       <div class="tiles" id="ov-tiles"></div>
-      <div id="upload-flow"></div>
-    </div>
 
-    <div class="panel" id="split-panel">
-      <h2>Training and validation</h2>
-      <div id="split"></div>
-    </div>
-
-    <div class="panel" id="tl-panel">
-      <div class="row-between">
-        <h2>The whole record</h2>
-        <div class="tl-controls" id="tl-controls"></div>
+      <div class="panel" id="split-panel">
+        <div class="panel-head"><h2>Training and validation</h2><span class="muted small">Drag to change</span></div>
+        <div id="split"></div>
       </div>
-      <p class="muted small" id="tl-note"></p>
-      <div id="tl-charts"></div>
-    </div>
 
-    <div class="panel">
-      <h2>Monitoring stations</h2>
-      <p class="muted small">Listed in order down the river. Each station is
-         checked against the others, so a reading that disagrees with every
-         neighbour stands out.</p>
-      <div class="table-wrap"><table id="ov-gauges">
-        <thead><tr>
-          <th>Station</th><th>Position on river</th><th>Measurements</th>
-          <th class="num">Readings present</th>
-        </tr></thead><tbody></tbody>
-      </table></div>
-    </div>
-
-    <div class="panel">
-      <h2>What is measured</h2>
-      <div class="table-wrap"><table id="ov-vars">
-        <thead><tr>
-          <th>Measurement</th><th class="num">Readings</th>
-          <th class="num">Missing</th><th class="num">Lowest</th><th class="num">Highest</th>
-        </tr></thead><tbody></tbody>
-      </table></div>
-    </div>
-  </section>
-
-  <!-- 2. FIND PROBLEMS --------------------------------------------------- -->
-  <section class="view" id="view-run">
-    <div class="panel">
-      <h2>Check the data for problems</h2>
-      <p class="muted small">
-        Five automated checks run in order. Nothing is changed or deleted yet —
-        readings are only marked for you to look at in step 3.
-      </p>
-      <div class="row" style="margin-top:12px">
-        <button class="action primary" id="btn-run">Run the checks</button>
-        <span class="small muted" id="run-status">Not started.</span>
+      <div class="panel" id="tl-panel">
+        <div class="panel-head"><h2>The whole record</h2><div class="tl-controls" id="tl-controls"></div></div>
+        <p class="muted small" id="tl-note"></p>
+        <div id="tl-charts"></div>
       </div>
+
+      <details class="panel fold">
+        <summary><h2>Stations and measurements</h2></summary>
+        <div class="table-wrap"><table id="ov-gauges">
+          <thead><tr><th>Station</th><th>Position</th><th>Measurements</th><th class="num">Readings present</th></tr></thead>
+          <tbody></tbody></table></div>
+        <div class="table-wrap"><table id="ov-vars">
+          <thead><tr><th>Measurement</th><th class="num">Readings</th><th class="num">Missing</th><th class="num">Lowest</th><th class="num">Highest</th></tr></thead>
+          <tbody></tbody></table></div>
+      </details>
+    </section>
+
+    <!-- 2. SCAN ------------------------------------------------------------- -->
+    <section class="view" id="view-run">
+      <div class="page-head">
+        <div><h1>Scan for problems</h1><p class="lede">Marks readings for review. Nothing is changed or deleted.</p></div>
+        <div class="head-actions">
+          <button class="action primary" id="btn-run">Run the scan</button>
+          <button class="action primary" id="btn-to-review" style="display:none" onclick="show('review')">Next: review <span aria-hidden="true">→</span></button>
+        </div>
+      </div>
+      <p class="status-line" id="run-status" role="status">Not started.</p>
       <div id="run-error"></div>
-    </div>
-    <div class="panel">
-      <h2>How a reading gets flagged, before anyone answers</h2>
-      <p class="muted small">Fixed rules from hydrology and instrument behaviour. Each
-         flag starts with a confidence; nothing has been learned yet.</p>
-      <div id="criteria"></div>
-    </div>
-    <div class="panel" id="stage-panel" style="display:none">
-      <h2>Progress</h2>
-      <div id="stages"></div>
-    </div>
-    <div class="panel" id="findings-panel" style="display:none">
-      <h2>What was found</h2>
-      <div class="tiles" id="find-tiles"></div>
-      <p class="muted small" style="margin-top:12px" id="find-note"></p>
-    </div>
-  </section>
-
-  <!-- 3. REVIEW ---------------------------------------------------------- -->
-  <section class="view" id="view-review">
-    <div class="panel" id="review-intro">
-      <div class="row-between">
-        <h2>Review the findings</h2>
-        <div id="batch" class="batch"></div>
+      <div class="panel" id="findings-panel" style="display:none">
+        <h2>What it found</h2>
+        <div class="tiles flat" id="find-tiles"></div>
+        <div id="find-bars"></div>
       </div>
-      <p class="muted small">
-        Reviewed in time order, a quarter at a time: each batch asks about the
-        readings in one quarter where your answer teaches the system most, then
-        updates every later quarter and moves on. Quarters already reviewed stay
-        as they were, and you are not asked about the same issue again.
-      </p>
-      <div class="tiles" id="rev-tiles" style="margin-top:12px"></div>
-      <div id="update-bar" class="update-bar"></div>
-      <div id="segments"></div>
+      <div class="panel" id="stage-panel" style="display:none">
+        <h2>Checks run</h2>
+        <div id="stages"></div>
+      </div>
+      <details class="panel fold">
+        <summary><h2>How a reading gets flagged</h2></summary>
+        <div id="criteria"></div>
+      </details>
+    </section>
+
+    <!-- 3. REVIEW ----------------------------------------------------------- -->
+    <section class="view" id="view-review">
+      <div class="review-bar" id="review-intro">
+        <div id="strip"></div>
+        <div class="review-controls">
+          <div class="batch-progress" id="batch-progress"></div>
+          <div class="spacer"></div>
+          <span id="demo-controls"></span>
+          <details class="menu" id="review-menu">
+            <summary class="action">Settings</summary>
+            <div class="menu-body">
+              <div class="menu-row"><span>Questions per batch</span><div id="batch"></div></div>
+              <div class="menu-row"><span>Go through</span><div id="walk"></div></div>
+              <div class="menu-row"><span id="update-note"></span><button class="action small-btn" id="btn-update">Update now</button></div>
+            </div>
+          </details>
+        </div>
+      </div>
+      <div id="demo-result"></div>
       <div id="update-summary"></div>
-      <div id="demo" class="demo" style="display:none">
-        <h3>Demo: answer from the technician's record</h3>
-        <div class="row" id="demo-controls"></div>
-        <div id="demo-result"></div>
-        <div id="demo-progress"></div>
-      </div>
-    </div>
-    <div id="review-cards"></div>
-  </section>
+      <div id="review-cards"></div>
+      <p class="keys" id="review-keys" hidden><kbd>F</kbd> fine <kbd>E</kbd> error <kbd>S</kbd> skip <kbd>A</kbd> whole stretch on or off <kbd>1</kbd>–<kbd>4</kbd> zoom <kbd>R</kbd> reason</p>
+    </section>
 
-  <!-- 4. MEMORY ---------------------------------------------------------- -->
-  <section class="view" id="view-memory">
-    <div class="panel">
-      <h2>What the system has learned from your team</h2>
-      <p class="muted small">
-        Every decision is kept, with the name of the person who made it. The
-        system uses them to stop asking settled questions and to adjust how
-        sensitive each check is at each station.
-      </p>
-      <div class="tiles" id="mem-tiles" style="margin-top:12px"></div>
-    </div>
-    <div class="panel">
-      <h2>How this version learns</h2>
-      <p class="muted small" id="mem-version"></p>
+    <!-- 4. VALIDATE --------------------------------------------------------- -->
+    <section class="view" id="view-validate">
+      <div class="page-head">
+        <div><h1>Did it learn?</h1><p class="lede" id="val-lede"></p></div>
+        <div class="head-actions"><button class="action primary" id="btn-validate">Validate</button></div>
+      </div>
+      <div id="val-error"></div>
+      <div id="val-result"></div>
+      <div class="panel" id="curve-panel">
+        <div class="panel-head"><h2>Quarter by quarter</h2><div id="curve-metric"></div></div>
+        <p class="muted small">Each period, scored just before anyone answered about it.</p>
+        <div id="curve"></div>
+      </div>
+      <details class="panel fold" id="train-score" style="display:none">
+        <summary><h2>Score on the training data itself</h2></summary>
+        <p class="muted small">Optimistic: includes the readings it was told the answers to.</p>
+        <div id="demo-progress"></div>
+      </details>
+    </section>
+
+    <!-- 5. MEMORY ----------------------------------------------------------- -->
+    <section class="view" id="view-memory">
+      <div class="page-head">
+        <div><h1>What it learned</h1><p class="lede" id="mem-version"></p></div>
+      </div>
+      <div class="tiles" id="mem-tiles"></div>
       <div class="learn-grid">
         <div class="learn-box">
-          <h3><span class="num">1</span> Check sensitivity</h3>
-          <p class="muted small">When people mostly turn down one check's flags,
-             that check becomes stricter where it happened.</p>
+          <h3>Stricter checks</h3>
+          <p class="muted small">Checks people keep turning down get stricter.</p>
           <div id="mem-policy"></div>
         </div>
         <div class="learn-box">
-          <h3><span class="num">2</span> Similar past answers</h3>
-          <p class="muted small">Each new flag is compared with flags people have
-             already answered, and leans the way the most similar ones went.</p>
+          <h3>Similar past answers</h3>
+          <p class="muted small">New flags lean the way similar answers went.</p>
           <div id="mem-examples"></div>
         </div>
         <div class="learn-box" id="mem-llm-box">
-          <h3><span class="num">3</span> Rules written by Claude</h3>
+          <h3>Rules by Claude</h3>
           <div id="mem-llm"></div>
         </div>
       </div>
-    </div>
-    <div class="panel">
-      <h2>Decisions by station and check</h2>
-      <div class="table-wrap"><table id="mem-calib">
-        <thead><tr>
-          <th>Check</th><th>Station</th><th>Measurement</th>
-          <th class="num">Confirmed</th><th class="num">Rejected</th><th class="num">Rejection rate</th>
-        </tr></thead><tbody></tbody>
-      </table></div>
-    </div>
-    <div class="panel">
-      <h2>Extra checks designed from past missed faults</h2>
-      <p class="muted small">Checks added on top of the built-in ones, each designed from faults
-         technicians fixed but the built-in checks missed, with its track record.</p>
-      <div id="mem-checks"></div>
-    </div>
-    <div class="panel">
-      <h2>Rules</h2>
-      <p class="muted small">Each rule says which flags it covers and what to do with
-         them. Until at least two people have upheld a rule in three or more
-         sessions, it only leans a decision; it never makes one alone.</p>
-      <div id="mem-rules"></div>
-    </div>
-  </section>
-</main>
+      <div class="panel">
+        <h2>Rules</h2>
+        <p class="muted small">A rule only leans a decision until two people have upheld it in three sessions.</p>
+        <div id="mem-rules"></div>
+      </div>
+      <details class="panel fold">
+        <summary><h2>Decisions by station and check</h2></summary>
+        <div class="table-wrap"><table id="mem-calib">
+          <thead><tr><th>Check</th><th>Station</th><th>Measurement</th><th class="num">Confirmed</th><th class="num">Rejected</th><th class="num">Rejection rate</th></tr></thead>
+          <tbody></tbody></table></div>
+      </details>
+      <details class="panel fold">
+        <summary><h2>Extra checks from past missed faults</h2></summary>
+        <div id="mem-checks"></div>
+      </details>
+    </section>
+  </main>
+</div>
+
+<dialog id="upload-dialog" aria-label="Upload a CSV">
+  <button class="ghost dialog-close" onclick="this.closest('dialog').close()" aria-label="Close">Close</button>
+  <div id="upload-flow"></div>
+</dialog>
+<div class="drop-veil" id="drop-veil" hidden><div>Drop your CSV to upload</div></div>
+<div class="toast" id="flash" role="status" hidden></div>
 
 <script src="app.js"></script>
 </body>
