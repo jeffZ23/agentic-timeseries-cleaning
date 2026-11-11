@@ -330,10 +330,14 @@ function renderUpload(d) {
    Every station's full record of one measurement, binned to about one column
    per pixel (each column keeps its lowest and highest reading, so a one-hour
    spike survives). Red: what the technician marked, or what the checks flag. */
-const TL = {variable: '', marks: 'record'};
+const TL = {variable: '', marks: 'record', start: '', end: ''};
+const tms = t => new Date(t.replace(' ', 'T')).getTime();
+const stamp = ms => { const d = new Date(ms); return `${iso(d)} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+const HOUR = 36e5, MIN_SPAN = 12 * HOUR;
 
 async function loadTimeline() {
-  const d = await api(`/api/timeline?variable=${TL.variable}&marks=${TL.marks}`);
+  const q = new URLSearchParams({variable: TL.variable, marks: TL.marks, start: TL.start, end: TL.end});
+  const d = await api('/api/timeline?' + q);
   if (!d.ok) { $('#tl-panel').style.display = 'none'; return; }
   $('#tl-panel').style.display = '';
   Object.assign(TL, {variable: d.variable, marks: d.marks, data: d});
@@ -341,29 +345,67 @@ async function loadTimeline() {
     `<button class="seg ${k === on ? 'on' : ''}" aria-pressed="${k === on}" ${ok === false ? 'disabled' : ''}
        title="${tip || ''}" onclick="${fn}('${k}')">${label}</button>`).join('')}</span>`;
   $('#tl-controls').innerHTML =
-    seg(d.variables.map(x => [x, niceVar(x).replace(' (cloudiness)', '')]), d.variable, 'tlVariable') +
+    seg(d.variables.map(x => [x, esc(niceVar(x).replace(' (cloudiness)', ''))]), d.variable, 'tlVariable') +
     seg([['record', 'Answer key', d.sources.record, 'Hours the technician marked as faulty'],
          ['checks', 'Checks', d.sources.checks, d.sources.checks ? 'Hours the checks flagged in the latest scan' : 'Run the scan in step 2 first']],
         d.marks, 'tlMarks');
   const marked = d.stations.reduce((a, s) => a + s.n_marked, 0);
-  const hours = d.stations.reduce((a, s) => a + s.n_hours, 0);
   $('#tl-note').innerHTML = `<span class="key-red">Red</span>: ${marked.toLocaleString()} hours ` +
     (d.marks === 'record' ? 'the technician marked as faulty' : 'the checks flagged') +
-    ` (${pct(marked / Math.max(1, hours))}).` +
-    (d.holdout ? ` Shaded: held out for validation, marks hidden.` : '');
+    (d.holdout ? '. Shaded: held out for validation, marks hidden' : '') +
+    `. <span class="muted">Drag across a chart to zoom, click a reading for detail.</span>`;
+  tlNav(d);
   $('#tl-charts').innerHTML = d.stations.map((s, i) => tlChart(s, d, i)).join('') + tlAxis(d);
   $$('svg.tl').forEach(tlHover);
 }
-window.tlVariable = k => { TL.variable = k; loadTimeline(); };
+window.tlVariable = k => { TL.variable = k; $('#tl-detail').innerHTML = ''; loadTimeline(); };
 window.tlMarks = k => { TL.marks = k; loadTimeline(); };
 
-const TLW = 900, TLP = 8, TLTOP = 18, TLAX = 70;
-const tlX = (i, n) => TLP + i / (n - 1) * (TLW - TLP * 2);
+/* Where the view sits in the whole record, with ways back out and along. */
+function tlNav(d) {
+  const a = tms(d.first), b = tms(d.last), s = tms(d.t0), e = tms(d.t1);
+  const zoomed = e - s < b - a - HOUR;
+  const left = (s - a) / (b - a) * 100, width = Math.max(1.2, (e - s) / (b - a) * 100);
+  const days = (e - s) / 864e5;
+  $('#tl-nav').innerHTML = `
+    <div class="tl-mini" id="tl-mini" title="The whole record; click to jump there">
+      <div class="tl-window" style="left:${left}%;width:${width}%"></div></div>
+    <div class="tl-nav-row">
+      <span class="tl-range">${zoomed ? `${stamp(s)} to ${stamp(e)} · ${days >= 2 ? Math.round(days) + ' days' : Math.round(days * 24) + ' hours'}${d.hourly ? ' · every hour shown' : ''}` : `Whole record, ${day(d.first)} to ${day(d.last)}`}</span>
+      <span class="spacer"></span>
+      <span class="seg-group">
+        <button class="seg" onclick="tlPan(-1)" ${s <= a ? 'disabled' : ''} aria-label="Earlier">← Earlier</button>
+        <button class="seg" onclick="tlZoom(0.5)" ${e - s <= MIN_SPAN ? 'disabled' : ''}>Zoom in</button>
+        <button class="seg" onclick="tlZoom(2)" ${zoomed ? '' : 'disabled'}>Zoom out</button>
+        <button class="seg" onclick="tlPan(1)" ${e >= b ? 'disabled' : ''} aria-label="Later">Later →</button>
+      </span>
+      <button class="action small-btn" onclick="tlReset()" ${zoomed ? '' : 'disabled'}>Whole record</button>
+    </div>`;
+  $('#tl-mini').onclick = ev => {
+    const r = ev.currentTarget.getBoundingClientRect(), mid = a + (ev.clientX - r.left) / r.width * (b - a);
+    tlShow(mid - (e - s) / 2, mid + (e - s) / 2);
+  };
+}
 
-const tlTime = (t, d) => {
-  const t0 = new Date(d.t0.replace(' ', 'T')), t1 = new Date(d.t1.replace(' ', 'T'));
-  return TLP + (new Date(t.replace(' ', 'T')) - t0) / (t1 - t0) * (TLW - TLP * 2);
-};
+/* Every move keeps the view inside the record and at least half a day wide. */
+function tlShow(s, e) {
+  const d = TL.data, a = tms(d.first), b = tms(d.last);
+  let span = Math.min(b - a, Math.max(MIN_SPAN, e - s));
+  s = Math.max(a, Math.min(s, b - span));
+  e = s + span;
+  if (span >= b - a - HOUR) { TL.start = TL.end = ''; }
+  else { TL.start = stamp(Math.floor(s / HOUR) * HOUR); TL.end = stamp(Math.ceil(e / HOUR) * HOUR); }
+  loadTimeline();
+}
+window.tlShow = tlShow;
+window.tlReset = () => { TL.start = TL.end = ''; loadTimeline(); };
+window.tlPan = dir => { const d = TL.data, s = tms(d.t0), e = tms(d.t1), step = (e - s) * 0.5 * dir; tlShow(s + step, e + step); };
+window.tlZoom = f => { const d = TL.data, s = tms(d.t0), e = tms(d.t1), mid = (s + e) / 2, h = (e - s) * f / 2; tlShow(mid - h, mid + h); };
+
+const TLW = 900, TLP = 8, TLTOP = 18, TLAX = 70;
+const tlX = (i, n) => TLP + (n < 2 ? 0 : i / (n - 1)) * (TLW - TLP * 2);
+
+const tlTime = (t, d) => TLP + (tms(t) - tms(d.t0)) / Math.max(1, tms(d.t1) - tms(d.t0)) * (TLW - TLP * 2);
 
 function tlChart(s, d, k) {
   const n = d.bins, Y = val => TLAX - (val - s.lo) / ((s.hi - s.lo) || 1) * (TLAX - TLTOP);
@@ -373,29 +415,44 @@ function tlChart(s, d, k) {
     const y1 = Math.max(TLTOP, Y(b)), y2 = Math.min(TLAX, Math.max(Y(a), y1 + minH));
     return `M${tlX(i, n).toFixed(1)} ${y1.toFixed(1)}V${y2.toFixed(1)}`;
   }).join('');
+  // Zoomed to single hours, the readings join up as a line.
+  const line = d.hourly ? s.env.map(([a], i) => a === null ? null : `${tlX(i, n).toFixed(1)} ${Math.max(TLTOP, Math.min(TLAX, Y(a))).toFixed(1)}`)
+    .reduce((acc, pt, i, arr) => pt === null ? acc : acc + (i && arr[i - 1] !== null ? 'L' : 'M') + pt, '') : '';
   const rug = s.rug.map((c, i) => c ? `M${tlX(i, n).toFixed(1)} ${TLAX + 3}v5` : '').join('');
-  const u = d.unit;
+  const hx = d.holdout && tms(d.holdout) < tms(d.t1) ? Math.max(TLP, tlTime(d.holdout, d)) : null;
   return `<div class="tl-wrap"><svg class="tl" data-k="${k}" viewBox="0 0 ${TLW} ${TLAX + 10}" role="img"
-      aria-label="${s.name}: whole record of ${niceVar(d.variable)}, ${s.n_marked} hours marked in red">
-    <text x="${TLP}" y="12" font-size="12" font-weight="600" fill="var(--text-primary)">${s.name}</text>
+      aria-label="${esc(s.name)}: ${niceVar(d.variable)}, ${s.n_marked} hours marked in red">
+    <text x="${TLP}" y="12" font-size="12" font-weight="600" fill="var(--text-primary)">${esc(s.name)}</text>
     <text x="${TLW - TLP}" y="12" font-size="11" text-anchor="end" fill="var(--text-secondary)">${
-      s.n_marked.toLocaleString()} hours red · ${fmt(s.lo, 1)}–${fmt(s.hi, 1)} ${u}</text>
-    ${d.holdout ? (x => `<rect x="${x.toFixed(1)}" y="${TLTOP}" width="${(TLW - TLP - x).toFixed(1)}" height="${TLAX - TLTOP}" fill="var(--text-secondary)" opacity=".12"/>`)(tlTime(d.holdout, d)) : ''}
+      s.n_marked.toLocaleString()} hours red · ${fmt(s.lo, 1)}–${fmt(s.hi, 1)} ${d.unit}</text>
+    ${hx !== null ? `<rect x="${hx.toFixed(1)}" y="${TLTOP}" width="${(TLW - TLP - hx).toFixed(1)}" height="${TLAX - TLTOP}" fill="var(--text-secondary)" opacity=".12"/>` : ''}
     <line x1="${TLP}" y1="${TLAX}" x2="${TLW - TLP}" y2="${TLAX}" stroke="var(--line-strong)"/>
-    <path d="${cols(s.env, 0.8)}" stroke="var(--series-1)" stroke-width="${w.toFixed(2)}" opacity=".8"/>
-    <path d="${cols(s.red, 1.5)}" stroke="var(--critical)" stroke-width="${Math.max(2.2, w).toFixed(2)}"/>
+    ${line ? `<path d="${line}" fill="none" stroke="var(--series-1)" stroke-width="1.6" stroke-linejoin="round"/>`
+           : `<path d="${cols(s.env, 0.8)}" stroke="var(--series-1)" stroke-width="${w.toFixed(2)}" opacity=".8"/>`}
+    <path d="${cols(s.red, 1.5)}" stroke="var(--critical)" stroke-width="${Math.max(2.2, Math.min(w, 6)).toFixed(2)}" stroke-linecap="round"/>
     <path d="${rug}" stroke="var(--critical)" stroke-width="1.4"/>
+    <rect class="tl-sel" y="${TLTOP}" height="${TLAX - TLTOP}" width="0" style="display:none"/>
     <line class="tl-x" x1="0" x2="0" y1="${TLTOP}" y2="${TLAX + 8}" stroke="var(--text-primary)" opacity=".5" style="display:none"/>
   </svg><div class="tip"></div></div>`;
 }
 
+/* Ticks to suit the span on screen: years, months, days or hours. */
 function tlAxis(d) {
-  const t0 = new Date(d.t0.replace(' ', 'T')), t1 = new Date(d.t1.replace(' ', 'T'));
-  const span = t1 - t0, ticks = [], years = span > 400 * 864e5;
-  const c = new Date(t0.getFullYear(), years ? 0 : t0.getMonth(), 1);
-  while (c <= t1) {
-    if (c >= t0) ticks.push([(c - t0) / span, years ? c.getFullYear() : MONTHS[c.getMonth()]]);
-    years ? c.setFullYear(c.getFullYear() + 1) : c.setMonth(c.getMonth() + 1);
+  const t0 = tms(d.t0), t1 = tms(d.t1), span = t1 - t0, ticks = [];
+  const c = new Date(t0);
+  let next, label;
+  if (span > 800 * 864e5) { c.setMonth(0, 1); c.setHours(0, 0, 0, 0); next = () => c.setFullYear(c.getFullYear() + 1); label = () => c.getFullYear(); }
+  else if (span > 75 * 864e5) { c.setDate(1); c.setHours(0, 0, 0, 0); next = () => c.setMonth(c.getMonth() + 1);
+    label = () => c.getMonth() ? MONTHS[c.getMonth()] : `${MONTHS[0]} ${c.getFullYear()}`; }
+  else if (span > 3 * 864e5) { const every = span > 30 * 864e5 ? 7 : span > 10 * 864e5 ? 2 : 1;
+    c.setHours(0, 0, 0, 0); next = () => c.setDate(c.getDate() + every); label = () => `${MONTHS[c.getMonth()]} ${c.getDate()}`; }
+  else { const every = span > 36 * HOUR ? 6 : 3; c.setMinutes(0, 0, 0); c.setHours(c.getHours() - c.getHours() % every);
+    next = () => c.setHours(c.getHours() + every);
+    label = () => c.getHours() ? `${String(c.getHours()).padStart(2, '0')}:00` : `${MONTHS[c.getMonth()]} ${c.getDate()}`; }
+  for (let guard = 0; c.getTime() <= t1 && guard < 400; guard++) {
+    const f = (c.getTime() - t0) / span;
+    if (c.getTime() >= t0 && f < 0.96) ticks.push([f, label()]);      // a label at the very end would be cut off
+    next();
   }
   return `<svg class="tl-axis" viewBox="0 0 ${TLW} 18" aria-hidden="true">${ticks.map(([f, l]) => {
     const x = TLP + f * (TLW - TLP * 2);
@@ -403,22 +460,118 @@ function tlAxis(d) {
       <text x="${x + 3}" y="15" font-size="11" fill="var(--text-secondary)">${l}</text>`; }).join('')}</svg>`;
 }
 
+/* Hover reads a column; drag across the chart zooms to that stretch on every
+   station; a click opens the readings around that moment. */
 function tlHover(svg) {
   const d = TL.data, s = d.stations[+svg.dataset.k], n = d.bins;
-  const tip = svg.parentElement.querySelector('.tip'), line = svg.querySelector('.tl-x');
-  const t0 = new Date(d.t0.replace(' ', 'T')).getTime(), t1 = new Date(d.t1.replace(' ', 'T')).getTime();
-  const day = ms => new Date(ms).toISOString().slice(0, 10);
+  const tip = svg.parentElement.querySelector('.tip'), line = svg.querySelector('.tl-x'), sel = svg.querySelector('.tl-sel');
+  const t0 = tms(d.t0), t1 = tms(d.t1), step = n > 1 ? (t1 - t0) / (n - 1) : 0;
+  const toX = e => { const r = svg.getBoundingClientRect(); return Math.max(TLP, Math.min(TLW - TLP, (e.clientX - r.left) / r.width * TLW)); };
+  const toI = x => Math.max(0, Math.min(n - 1, Math.round((x - TLP) / (TLW - TLP * 2) * (n - 1))));
+  const toT = x => t0 + (x - TLP) / (TLW - TLP * 2) * (t1 - t0);
+  let from = null;
   svg.addEventListener('pointermove', e => {
-    const r = svg.getBoundingClientRect(), x = (e.clientX - r.left) / r.width * TLW;
-    const i = Math.max(0, Math.min(n - 1, Math.round((x - TLP) / (TLW - TLP * 2) * (n - 1))));
-    const step = (t1 - t0) / (n - 1), [a, b] = s.env[i];
+    const x = toX(e), i = toI(x), [a, b] = s.env[i];
+    if (from !== null) {
+      sel.setAttribute('x', Math.min(from, x)); sel.setAttribute('width', Math.abs(x - from)); sel.style.display = '';
+    }
     line.setAttribute('x1', tlX(i, n)); line.setAttribute('x2', tlX(i, n)); line.style.display = '';
-    tip.innerHTML = `<div class="tip-time">${day(t0 + (i - 0.5) * step)} to ${day(t0 + (i + 0.5) * step)}</div>` +
-      `<div>${a === null ? 'No readings' : `Readings ${fmt(a, 2)}–${fmt(b, 2)} ${d.unit}`}</div>` +
-      (s.rug[i] ? `<div class="tip-flag">${s.rug[i]} hour${s.rug[i] === 1 ? '' : 's'} marked red</div>` : '');
+    const when = d.hourly ? stamp(t0 + i * step) : `${stamp(t0 + (i - 0.5) * step).slice(0, 10)} to ${stamp(t0 + (i + 0.5) * step).slice(0, 10)}`;
+    tip.innerHTML = `<div class="tip-time">${when}</div>` +
+      `<div>${a === null ? 'No reading' : d.hourly ? `${fmt(a, 2)} ${d.unit}` : `${fmt(a, 2)}–${fmt(b, 2)} ${d.unit}`}</div>` +
+      (s.rug[i] ? `<div class="tip-flag">${d.hourly ? 'Marked red' : `${s.rug[i]} hour${s.rug[i] === 1 ? '' : 's'} marked red`}</div>` : '') +
+      `<div class="tip-muted">${from !== null ? 'Release to zoom here' : 'Click for detail, drag to zoom'}</div>`;
     tip.style.display = 'block';
-    const px = tlX(i, n) / TLW * r.width;
+    const r = svg.getBoundingClientRect(), px = tlX(i, n) / TLW * r.width;
     tip.style.left = Math.max(0, px + 14 + tip.offsetWidth > r.width ? px - 14 - tip.offsetWidth : px + 14) + 'px';
+  });
+  svg.addEventListener('pointerdown', e => { from = toX(e); svg.setPointerCapture(e.pointerId); });
+  svg.addEventListener('pointerup', e => {
+    if (from === null) return;
+    const x = toX(e), a = from;
+    from = null; sel.style.display = 'none';
+    if (Math.abs(x - a) > 6) tlShow(toT(Math.min(a, x)), toT(Math.max(a, x)));
+    else tlDetail(s, toT(x));
+  });
+  svg.addEventListener('pointerleave', () => { if (from === null) { tip.style.display = 'none'; line.style.display = 'none'; } });
+}
+
+/* ---------- one station, hour by hour, around a moment ---------- */
+const CHK = Object.assign({}, CHECK);
+async function tlDetail(s, at) {
+  const d = TL.data, span = Math.min(3 * 864e5, Math.max(36 * HOUR, (tms(d.t1) - tms(d.t0)) / 12));
+  const start = stamp(Math.floor((at - span / 2) / HOUR) * HOUR), end = stamp(Math.ceil((at + span / 2) / HOUR) * HOUR);
+  const box = $('#tl-detail');
+  box.innerHTML = `<div class="tl-detail"><div class="empty small"><div class="spinner"></div>Loading readings…</div></div>`;
+  const r = await api('/api/readings?' + new URLSearchParams({sensor: s.sensor_id, variable: d.variable, start, end}));
+  if (!r.ok) { box.innerHTML = `<div class="notice err">${esc(r.error)}</div>`; return; }
+  const STATUS = f => f.decided === 'anomaly' ? `<span class="badge critical">Error · ${f.by === 'you' ? 'you answered' : f.by === 'memory' ? 'from memory' : 'clear-cut'}</span>`
+    : f.decided === 'normal' ? `<span class="badge good">Fine · ${f.by === 'you' ? 'you answered' : f.by === 'memory' ? 'from memory' : 'dismissed'}</span>`
+    : f.confidence != null ? `<span class="badge warning">Open · ${Math.round(f.confidence * 100)}% likely an error</span>`
+    : r.scanned ? '<span class="badge">Missed by the checks</span>' : '<span class="badge">Scan not run yet</span>';
+  const shown = r.flags.slice(0, 60);
+  box.innerHTML = `<div class="tl-detail">
+    <div class="panel-head"><div><h3 style="margin:0">${esc(r.station)} · ${esc(niceVar(r.variable))}</h3>
+      <span class="small muted">${r.start.slice(0, 16)} to ${r.end.slice(0, 16)}, every hour</span></div>
+      <div class="row" style="gap:8px"><button class="action small-btn" onclick="tlShow(${tms(r.start)}, ${tms(r.end)})">Zoom all stations here</button>
+      <button class="ghost" onclick="$('#tl-detail').innerHTML=''">Close</button></div></div>
+    <div class="chartwrap">${detailChart(r)}<div class="tip"></div></div>
+    ${r.flags.length ? `<div class="table-wrap"><table>
+      <thead><tr><th>Hour</th><th class="num">Reading</th><th>Flagged by</th><th>Answer key</th><th>Review</th></tr></thead>
+      <tbody>${shown.map(f => `<tr><td class="nowrap">${f.t}</td><td class="num">${fmt(f.value, 2)} ${r.unit}</td>
+        <td>${f.checks.map(c => CHK[c] || c).join(', ') || '—'}</td>
+        <td>${f.record ? '<span class="key-red">Marked faulty</span>' : '—'}</td><td>${STATUS(f)}</td></tr>`).join('')}</tbody></table></div>
+      ${r.flags.length > shown.length ? `<p class="small muted">First ${shown.length} of ${r.flags.length} flagged hours.</p>` : ''}`
+      : '<p class="small muted" style="margin-top:8px">No flagged hours here.</p>'}
+    ${r.holdout && r.end >= r.holdout ? '<p class="small muted">Hours in the validation period show readings only.</p>' : ''}
+  </div>`;
+  detailHover(box.querySelector('svg'), r);
+  box.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+}
+
+function detailChart(r) {
+  const W = 900, H = 200, L = 46, R = 12, T = 12, B = 26;
+  const vals = r.v.filter(x => x !== null);
+  if (!vals.length) return '<div class="empty small">No readings here.</div>';
+  const sorted = [...vals].sort((a, b) => a - b);
+  let lo = sorted[Math.floor(sorted.length * .01)], hi = sorted[Math.ceil(sorted.length * .99) - 1];
+  if (hi - lo < 1e-9) { lo -= 1; hi += 1; }
+  const pad = (hi - lo) * .12; lo -= pad; hi += pad;
+  const n = r.t.length, X = i => L + (n < 2 ? 0 : i / (n - 1)) * (W - L - R);
+  const Y = v => T + (1 - (Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo)) * (H - T - B);
+  let path = '';
+  r.v.forEach((v, i) => { if (v !== null) path += (i && r.v[i - 1] !== null ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(v).toFixed(1); });
+  const dots = r.v.map((v, i) => v !== null && r.red[i] ? `<circle cx="${X(i).toFixed(1)}" cy="${Y(v).toFixed(1)}" r="3.5" fill="var(--critical)" stroke="var(--panel)" stroke-width="1.5"/>` : '').join('');
+  const every = Math.max(1, Math.ceil(n / 8));
+  const hx = r.holdout ? r.t.findIndex(t => t >= r.holdout.slice(0, 16)) : -1;
+  DETAIL.geo = {W, L, R, X, Y, n};
+  return `<svg class="chart detail" viewBox="0 0 ${W} ${H}" role="img" aria-label="Hourly readings at ${esc(r.station)}, flagged hours in red">
+    ${hx >= 0 ? `<rect x="${X(hx)}" y="${T}" width="${W - R - X(hx)}" height="${H - T - B}" fill="var(--text-secondary)" opacity=".12"/>` : ''}
+    <line x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}" stroke="var(--line-strong)"/>
+    <text x="${L - 6}" y="${T + 8}" font-size="11" text-anchor="end" fill="var(--text-muted)">${fmt(hi, 1)}</text>
+    <text x="${L - 6}" y="${H - B}" font-size="11" text-anchor="end" fill="var(--text-muted)">${fmt(lo, 1)}</text>
+    ${r.t.map((t, i) => i % every ? '' : `<text x="${X(i)}" y="${H - 8}" font-size="11" text-anchor="middle" fill="var(--text-muted)">${t.slice(5)}</text>`).join('')}
+    <path d="${path}" fill="none" stroke="var(--series-1)" stroke-width="2" stroke-linejoin="round"/>
+    ${dots}
+    <line class="dx" y1="${T}" y2="${H - B}" stroke="var(--text-primary)" opacity=".4" style="display:none"/>
+  </svg>`;
+}
+const DETAIL = {};
+
+function detailHover(svg, r) {
+  if (!svg) return;
+  const g = DETAIL.geo, tip = svg.parentElement.querySelector('.tip'), line = svg.querySelector('.dx');
+  const byHour = Object.fromEntries(r.flags.map(f => [f.t, f]));
+  svg.addEventListener('pointermove', e => {
+    const b = svg.getBoundingClientRect(), x = (e.clientX - b.left) / b.width * g.W;
+    const i = Math.max(0, Math.min(g.n - 1, Math.round((x - g.L) / (g.W - g.L - g.R) * (g.n - 1))));
+    const f = byHour[r.t[i]];
+    line.setAttribute('x1', g.X(i)); line.setAttribute('x2', g.X(i)); line.style.display = '';
+    tip.innerHTML = `<div class="tip-time">${r.t[i]}</div><div>${r.v[i] === null ? 'No reading' : `${fmt(r.v[i], 2)} ${r.unit}`}</div>` +
+      (f ? `<div class="tip-flag">${[...f.checks.map(c => CHK[c] || c), f.record ? 'marked in the answer key' : ''].filter(Boolean).join(' · ')}</div>` : '');
+    tip.style.display = 'block';
+    const px = g.X(i) / g.W * b.width;
+    tip.style.left = Math.max(0, px + 14 + tip.offsetWidth > b.width ? px - 14 - tip.offsetWidth : px + 14) + 'px';
   });
   svg.addEventListener('pointerleave', () => { tip.style.display = 'none'; line.style.display = 'none'; });
 }

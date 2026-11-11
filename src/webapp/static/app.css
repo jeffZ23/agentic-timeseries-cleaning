@@ -352,3 +352,16 @@ svg.curve { display: block; width: 100%; height: auto; cursor: crosshair; touch-
   h1 { font-size: 22px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; } }
+
+/* Zooming the whole record */
+svg.tl { touch-action: none; user-select: none; }
+svg.tl .tl-sel { fill: var(--series-1); fill-opacity: .14; stroke: var(--series-1); stroke-width: 1; }
+.tl-nav { margin-bottom: 8px; }
+.tl-mini { position: relative; height: 8px; border-radius: 5px; background: var(--sunken); box-shadow: inset 0 0 0 1px var(--line); cursor: pointer; }
+.tl-window { position: absolute; top: 0; bottom: 0; border-radius: 5px; background: var(--series-1); opacity: .55; transition: left .2s, width .2s; }
+.tl-nav-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+.tl-range { font-size: 13px; font-weight: 550; font-variant-numeric: tabular-nums; }
+.tl-detail { margin-top: 14px; padding: 16px 18px; border-radius: 12px; background: var(--sunken); animation: rise .18s ease-out; }
+.tl-detail .chartwrap { margin: 10px 0 6px; }
+.tl-detail svg.chart { background: var(--panel); }
+.tl-detail table { font-size: 12.5px; }

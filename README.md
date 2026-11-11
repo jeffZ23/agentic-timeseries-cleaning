@@ -55,7 +55,7 @@ Five steps down the left side, each showing where it stands:
 
 | Step | What it does |
 |---|---|
-| **1 · Data** | Upload a CSV (button or drag and drop), drag the training/validation split along whole quarters, and see every station's whole record with faulty hours in red. Marks inside the holdout stay hidden |
+| **1 · Data** | Upload a CSV (button or drag and drop), drag the training/validation split along whole quarters, and see every station's whole record with faulty hours in red. Drag across a chart to zoom every station to that stretch (down to single hours), pan earlier or later, and click a reading for its hourly detail: which check flagged each hour, whether the answer key marks it, and where its review stands. Marks inside the holdout stay hidden |
 | **2 · Scan** | Runs the checks and shows what each found. Nothing is changed. The rules behind each flag are one click away |
 | **3 · Review** | One question at a time, with the quarters along the top. A one-line reason, a chart to zoom and read exact values, and a confidence meter. Answer for the reading, for its whole flagged stretch, or drag across the chart to mark just the faulty part. Keys: `F` fine, `E` error, `S` skip, `A` whole stretch on or off, `R` reason, `1`-`4` zoom |
 | **4 · Validate** | Runs on the held-out data, read-only, against the checks alone, and charts each period as it looked before anyone answered about it |

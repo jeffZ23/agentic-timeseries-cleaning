@@ -252,7 +252,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(overview())
 
             if u.path == "/api/timeline":
-                return self._send(timeline(q.get("variable", [""])[0], q.get("marks", ["record"])[0]))
+                return self._send(timeline(q.get("variable", [""])[0], q.get("marks", ["record"])[0],
+                                           q.get("start", [""])[0], q.get("end", [""])[0]))
+
+            if u.path == "/api/readings":
+                return self._send(readings(*(q.get(k, [""])[0] for k in ("sensor", "variable", "start", "end"))))
 
             if u.path == "/api/criteria":
                 return self._send(criteria())
@@ -479,6 +483,7 @@ def overview() -> dict:
 # --------------------------------------------------------------------------
 
 TIMELINE_BINS = 700          # columns per chart: about one per pixel
+DETAIL_MAX = pd.Timedelta(days=14)
 _CACHE: dict = {}
 
 
@@ -532,13 +537,15 @@ def _check_marks() -> pd.DataFrame | None:
     return pd.concat([pd.DataFrame(reviewed, columns=list(later.columns)).drop_duplicates(), later])
 
 
-def timeline(variable: str, marks: str) -> dict:
-    """Every station's whole record of one measurement, with faulty hours marked.
+def timeline(variable: str, marks: str, start: str = "", end: str = "") -> dict:
+    """Every station's record of one measurement, with faulty hours marked.
 
+    The whole record, or the stretch from `start` to `end` when zoomed in.
     Binned to about one column per pixel: each column keeps the lowest and
-    highest reading in it, so a one-hour spike survives the binning. Error
-    codes and impossible values are left out of the line (they would flatten
-    it) but still count, and show, as marked hours.
+    highest reading in it, so a one-hour spike survives the binning; zoomed in
+    far enough, each column is one hour. Error codes and impossible values are
+    left out of the line (they would flatten it) but still count, and show, as
+    marked hours.
     """
     import domain
 
@@ -559,10 +566,18 @@ def timeline(variable: str, marks: str) -> dict:
     if holdout and mark is not None:         # the holdout's answers stay out of sight
         mark = _between(mark, None, holdout)
 
-    t0, t1 = df["timestamp"].min(), df["timestamp"].max()
+    first, last = df["timestamp"].min(), df["timestamp"].max()
+    try:
+        t0 = max(first, pd.Timestamp(start)) if start else first
+        t1 = min(last, pd.Timestamp(end)) if end else last
+    except ValueError:
+        t0, t1 = first, last
+    if t1 - t0 < pd.Timedelta(hours=6):
+        t0, t1 = first, last
     span = max(1.0, (t1 - t0).total_seconds())
+    bins = int(min(TIMELINE_BINS, span // 3600 + 1))
     lo_ok, hi_ok = domain.VALID_RANGES.get(variable, (-np.inf, np.inf))
-    block = df[df["variable"] == variable]
+    block = df[(df["variable"] == variable) & (df["timestamp"] >= t0) & (df["timestamp"] <= t1)]
     if mark is not None:
         hit = mark[mark["variable"] == variable].assign(_m=True)
         block = block.merge(hit, on=["timestamp", "sensor_id", "variable"], how="left")
@@ -590,11 +605,11 @@ def timeline(variable: str, marks: str) -> dict:
             lo, hi = 0.0, 1.0
         pad = (hi - lo) * 0.08 or 1.0
         lo, hi = max(lo - pad, lo_ok), hi + pad      # no room below what is possible
-        col = ((g["timestamp"] - t0).dt.total_seconds() / span * (TIMELINE_BINS - 1)).round().astype(int)
-        env = ok.groupby(col).agg(["min", "max"]).reindex(range(TIMELINE_BINS))
+        col = ((g["timestamp"] - t0).dt.total_seconds() / span * (bins - 1)).round().astype(int)
+        env = ok.groupby(col).agg(["min", "max"]).reindex(range(bins))
         red_v = v.where(~bad, np.where(v > hi, hi, lo)).clip(lo, hi).where(g["_m"])
-        red = red_v.groupby(col).agg(["min", "max"]).reindex(range(TIMELINE_BINS))
-        rug = g["_m"].groupby(col).sum().reindex(range(TIMELINE_BINS), fill_value=0)
+        red = red_v.groupby(col).agg(["min", "max"]).reindex(range(bins))
+        rug = g["_m"].groupby(col).sum().reindex(range(bins), fill_value=0)
         stations.append({
             "sensor_id": sensor,
             "name": names.get(sensor, sensor),
@@ -608,9 +623,67 @@ def timeline(variable: str, marks: str) -> dict:
         })
     stations.sort(key=lambda s: (s["order"], s["sensor_id"]))
     return {"ok": True, "variable": variable, "variables": variables, "marks": marks,
-            "sources": sources, "t0": str(t0), "t1": str(t1), "bins": TIMELINE_BINS,
+            "sources": sources, "t0": str(t0), "t1": str(t1), "bins": bins,
+            "first": str(first), "last": str(last), "hourly": bins == span // 3600 + 1,
             "train_start": split["train_start"], "train_end": split["train_end"], "holdout": holdout,
             "unit": _display_units().get(variable, ""), "stations": stations}
+
+
+def readings(sensor: str, variable: str, start: str, end: str) -> dict:
+    """One station's hourly readings over a short stretch, and every flag in it.
+
+    For each flagged hour: which checks raised it, whether the technician
+    marked it, and where the review stands (answered, settled by the system,
+    or open, with its confidence). Inside the holdout the readings are shown
+    but nothing about them is.
+    """
+    try:
+        t0, t1 = pd.Timestamp(start), pd.Timestamp(end)
+    except ValueError:
+        return {"ok": False, "error": "start and end must be times"}
+    t1 = min(t1, t0 + DETAIL_MAX)
+    df = _readings()
+    rows = df[(df["sensor_id"] == sensor) & (df["variable"] == variable)
+              & (df["timestamp"] >= t0) & (df["timestamp"] <= t1)].sort_values("timestamp")
+    holdout = (STATE.split_info()["validation"] or {}).get("start")
+    hidden = (lambda ts: ts >= pd.Timestamp(holdout)) if holdout else (lambda ts: False)
+
+    record = _record_marks()
+    marked = set() if record is None else set(record[(record["sensor_id"] == sensor) & (record["variable"] == variable)
+                                                     & (record["timestamp"] >= t0) & (record["timestamp"] <= t1)]["timestamp"])
+    checks: dict = {}
+    if STATE.session is not None:
+        frame = STATE.session.frame
+        cols = [c for c in REVIEWABLE_FLAGS if c in frame.columns]
+        near = frame[(frame["sensor_id"] == sensor) & (frame["variable"] == variable)
+                     & (frame["timestamp"] >= t0) & (frame["timestamp"] <= t1)]
+        for c in cols:
+            for ts in near.loc[near[c].astype(bool), "timestamp"]:
+                checks.setdefault(ts, []).append(REVIEWABLE_FLAGS[c])
+    points: dict = {}
+    for p in STATE.points:
+        if p.sensor_id == sensor and p.variable == variable and str(t0) <= p.timestamp <= str(t1):
+            points.setdefault(pd.Timestamp(p.timestamp), []).append(p)
+
+    def status(found) -> dict:
+        p = max(found, key=lambda x: x.is_labeled)            # an answer outranks an open flag
+        decided = p.label or {"definite": "anomaly", "likely_false": "normal"}.get(p.verdict)
+        by = ("you" if p.label_source == "human" else "memory" if p.label_source in ("ledger", "stretch", "rule")
+              else "system") if decided else None
+        return {"decided": decided, "by": by, "confidence": p.confidence, "reason": p.label_reason}
+
+    flags = []
+    for ts, value in zip(rows["timestamp"], rows["value"]):
+        if hidden(ts) or not (ts in marked or ts in checks or ts in points):
+            continue
+        flags.append({"t": str(ts)[:16], "value": _jsonable(value), "record": ts in marked,
+                      "checks": sorted(set(checks.get(ts, []) + [p.detector for p in points.get(ts, [])])),
+                      **(status(points[ts]) if ts in points else {"decided": None, "by": None, "confidence": None})})
+    return {"ok": True, "sensor": sensor, "station": _station_names().get(sensor, sensor), "variable": variable,
+            "unit": _display_units().get(variable, ""), "start": str(t0), "end": str(t1),
+            "t": [str(x)[:16] for x in rows["timestamp"]], "v": [_jsonable(x) for x in rows["value"]],
+            "red": [bool(ts in marked or ts in checks) and not hidden(ts) for ts in rows["timestamp"]],
+            "flags": flags, "holdout": holdout, "scanned": STATE.session is not None}
 
 
 def criteria() -> dict:

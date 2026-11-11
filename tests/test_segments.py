@@ -312,3 +312,40 @@ def test_keeping_the_proposed_split_keeps_its_reasons_and_warnings(tmp_path, mon
         assert saved["warnings"] and saved["reasons"] != ["You set this split."]
     finally:
         domain.activate(before)
+
+
+# -- zooming the whole record -----------------------------------------------------
+
+def test_zooming_in_shows_every_hour_and_a_click_lists_the_flags_with_where_review_stands(tmp_path, monkeypatch):
+    from webapp import server
+
+    st = _run(tmp_path)
+    monkeypatch.setattr(server, "STATE", st)
+    server._CACHE.clear()
+    whole = server.timeline("temp", "checks")
+    assert whole["bins"] == server.TIMELINE_BINS and not whole["hourly"]
+
+    flagged = next(p for p in st.points if p.detector == "flatline")
+    t = pd.Timestamp(flagged.timestamp)
+    near = server.timeline("temp", "checks", str(t - pd.Timedelta(hours=12)), str(t + pd.Timedelta(hours=12)))
+    assert near["hourly"] and near["bins"] == 25 and near["t0"] == str(t - pd.Timedelta(hours=12))
+    assert sum(s["n_marked"] for s in near["stations"]) >= 1
+
+    st.label_point(flagged.id, "normal", "calm")
+    r = server.readings(flagged.sensor_id, "temp", str(t - pd.Timedelta(hours=6)), str(t + pd.Timedelta(hours=6)))
+    row = next(f for f in r["flags"] if f["t"] == flagged.timestamp[:16])
+    assert "flatline" in row["checks"] and row["decided"] == "normal" and row["by"] == "you"
+    assert len(r["t"]) == 13 and r["red"][6]
+
+
+def test_the_detail_never_reveals_anything_inside_the_holdout(tmp_path, monkeypatch):
+    from webapp import server
+
+    st = _run(tmp_path)
+    monkeypatch.setattr(server, "STATE", st)
+    server._CACHE.clear()
+    t = pd.Timestamp(st.val_start)
+    r = server.readings("A", "temp", str(t - pd.Timedelta(days=2)), str(t + pd.Timedelta(days=60)))
+    assert r["end"] == str(t - pd.Timedelta(days=2) + server.DETAIL_MAX), "capped at two weeks"
+    assert all(f["t"] < st.val_start[:16] for f in r["flags"])
+    assert not any(red for x, red in zip(r["t"], r["red"]) if x >= st.val_start[:16])
